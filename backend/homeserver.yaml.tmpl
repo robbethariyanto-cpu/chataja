@@ -1,0 +1,115 @@
+# Matrix Synapse configuration template (Fase 1)
+# Rendered into infra/synapse-data/homeserver.yaml by infra/scripts/init-synapse.sh
+# Do NOT commit rendered homeserver.yaml or real secrets to Git.
+
+server_name: "${MATRIX_SERVER_NAME}"
+public_baseurl: "https://${MATRIX_DOMAIN}/"
+pid_file: /data/homeserver.pid
+web_client_location: "${FRONTEND_ORIGIN}/"
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ['0.0.0.0']
+    resources:
+      - names: [client, federation]
+        compress: false
+
+# PostgreSQL backend (UTF8 + C collation required by Synapse)
+database:
+  name: psycopg2
+  txn_limit: 10000
+  args:
+    user: "${POSTGRES_USER}"
+    password: "${POSTGRES_PASSWORD}"
+    database: "${POSTGRES_DB}"
+    host: postgres
+    port: 5432
+    cp_min: 5
+    cp_max: 10
+
+log_config: "/data/log.config"
+
+# Media repository stored locally on VPS disk for Fase 1.
+# Cloudflare R2 (S3 storage provider) is deferred to Fase 2.
+media_store_path: /data/media_store
+max_upload_size: 100M
+max_image_pixels: 32M
+url_preview_enabled: false
+dynamic_thumbnails: false
+
+# Security & secrets (generated uniquely by init-synapse.sh)
+signing_key_path: "/data/${MATRIX_SERVER_NAME}.signing.key"
+registration_shared_secret: "${SYNAPSE_REGISTRATION_SECRET}"
+macaroon_secret_key: "${SYNAPSE_MACAROON_SECRET}"
+form_secret: "${SYNAPSE_FORM_SECRET}"
+report_stats: false
+enable_metrics: false
+
+# Restricted user registration:
+# Keep disabled by default; create accounts via register_new_matrix_user CLI,
+# or temporarily switch to token-based registration if invite onboarding is needed.
+enable_registration: false
+enable_registration_without_verification: false
+registration_requires_token: true
+
+# Default E2EE for all private (invite-only) rooms.
+# Clients using matrix-sdk encrypt automatically once room state enables m.megolm.v1.aes-sha2.
+encryption_enabled_by_default_for_room_type: invite
+
+# Presence enabled for Phase 1 chat UX
+presence:
+  enabled: true
+  track_local_user_presence: true
+
+# Reasonable rate limits (never unlimited)
+rc_message:
+  per_second: 5
+  burst_count: 25
+
+rc_registration:
+  per_second: 0.1
+  burst_count: 3
+
+rc_login:
+  address:
+    per_second: 0.17
+    burst_count: 5
+  account:
+    per_second: 0.17
+    burst_count: 5
+  failed_attempts:
+    per_second: 0.17
+    burst_count: 3
+
+rc_joins:
+  local:
+    per_second: 0.5
+    burst_count: 10
+  remote:
+    per_second: 0.05
+    burst_count: 5
+
+rc_media_create:
+  per_second: 10
+  burst_count: 50
+
+# Federation is optional. Set federation_domain_whitelist: [] to keep server private,
+# or comment it out when enabling open federation via /.well-known/matrix/server.
+federation_domain_whitelist: ${FEDERATION_WHITELIST}
+
+trusted_key_servers:
+  - server_name: "matrix.org"
+
+suppress_key_server_warning: true
+
+# Retention & housekeeping defaults
+user_directory:
+  enabled: true
+  search_all_users: false
+  prefer_local_users: true
+
+# Synapse emits CORS headers natively for /_matrix/*; Caddy sets CORS for /.well-known/matrix/*.
+serve_server_wellknown: false

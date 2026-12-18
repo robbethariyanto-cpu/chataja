@@ -1,0 +1,88 @@
+services:
+  postgres:
+    image: postgres:${POSTGRES_IMAGE_TAG:-16-alpine}
+    container_name: matrix-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      # Synapse requires UTF8 encoding with C collation/ctype.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  synapse:
+    image: matrixdotorg/synapse:${SYNAPSE_IMAGE_TAG:-v1.121.0}
+    container_name: matrix-synapse
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SYNAPSE_CONFIG_PATH: /data/homeserver.yaml
+      TZ: UTC
+    volumes:
+      # Contains homeserver.yaml, log.config, signing key, and local media_store.
+      - ./synapse-data:/data
+    networks:
+      - backend_net
+      - proxy_net
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+
+  caddy:
+    image: caddy:${CADDY_IMAGE_TAG:-2-alpine}
+    container_name: matrix-caddy
+    restart: unless-stopped
+    depends_on:
+      synapse:
+        condition: service_healthy
+    environment:
+      MATRIX_DOMAIN: ${MATRIX_DOMAIN}
+      MATRIX_SERVER_NAME: ${MATRIX_SERVER_NAME}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - proxy_net
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  postgres_data:
+    name: matrix_postgres_data
+  caddy_data:
+    name: matrix_caddy_data
+  caddy_config:
+    name: matrix_caddy_config
+
+networks:
+  # Postgres is isolated here and never reachable from Caddy or the public Internet.
+  backend_net:
+    driver: bridge
+    internal: true
+  proxy_net:
+    driver: bridge

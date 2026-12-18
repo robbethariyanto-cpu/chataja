@@ -1,0 +1,90 @@
+# Caddyfile for Matrix Archive Chat (Fase 1)
+# Automatic HTTPS via Let's Encrypt for MATRIX_DOMAIN.
+#
+# Required env vars (injected via docker-compose.yml):
+#   MATRIX_DOMAIN      (e.g. matrix.example.com)
+#   MATRIX_SERVER_NAME (e.g. example.com)
+#   FRONTEND_ORIGIN    (e.g. https://chat.example.com)
+
+{$MATRIX_DOMAIN} {
+	# Baseline HTTP security headers
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Match Synapse max_upload_size (100M = 104.86 MB) with headroom for headers/overhead
+	request_body {
+		max_size 110MB
+	}
+
+	# Matrix well-known discovery (client & optional federation)
+	handle /.well-known/matrix/server {
+		header Content-Type "application/json"
+		header Access-Control-Allow-Origin "*"
+		respond `{"m.server":"{$MATRIX_DOMAIN}:443"}` 200
+	}
+
+	handle /.well-known/matrix/client {
+		header Content-Type "application/json"
+		header Access-Control-Allow-Origin "*"
+		respond `{"m.homeserver":{"base_url":"https://{$MATRIX_DOMAIN}"}}` 200
+	}
+
+	# Block Synapse Admin API from the public Internet.
+	# Run admin CLI tasks locally via `docker compose exec synapse ...` on the VPS.
+	handle /_synapse/admin/* {
+		respond "Forbidden" 403
+	}
+
+	# Proxy Matrix Client-Server, Media, Federation, and Synapse Client routes.
+	# CORS headers on /_matrix/* are emitted by Synapse itself.
+	handle /_matrix/* {
+		reverse_proxy synapse:8008 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle /_synapse/client/* {
+		reverse_proxy synapse:8008 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Lightweight health probe for uptime monitoring
+	handle /health {
+		reverse_proxy synapse:8008
+	}
+
+	# Reject unrelated paths on the homeserver domain
+	handle {
+		respond "Matrix Homeserver Ready" 200
+	}
+}
+
+# Optional: if MATRIX_SERVER_NAME differs from MATRIX_DOMAIN (e.g. example.com vs
+# matrix.example.com) and points to this same VPS, uncomment the block below to
+# serve /.well-known/matrix/* directly on the apex domain for federation.
+#
+# {$MATRIX_SERVER_NAME} {
+# 	handle /.well-known/matrix/server {
+# 		header Content-Type "application/json"
+# 		header Access-Control-Allow-Origin "*"
+# 		respond `{"m.server":"{$MATRIX_DOMAIN}:443"}` 200
+# 	}
+#
+# 	handle /.well-known/matrix/client {
+# 		header Content-Type "application/json"
+# 		header Access-Control-Allow-Origin "*"
+# 		respond `{"m.homeserver":{"base_url":"https://{$MATRIX_DOMAIN}"}}` 200
+# 	}
+#
+# 	handle {
+# 		respond "Not Found" 404
+# 	}
+# }

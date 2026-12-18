@@ -1,0 +1,6 @@
+{
+  "name": "Matrix Archive Chat (Fase 1)",
+  "description": "Monorepo aplikasi chat self-hosted berbasis Matrix Synapse (PostgreSQL, Caddy) dan frontend Rust/WASM (Leptos CSR) dengan dukungan impor arsip WhatsApp & Telegram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
