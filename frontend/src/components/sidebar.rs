@@ -382,7 +382,7 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                     }
                     fallback=|| view! {
                         <div style="padding: 12px 10px; color: var(--text-muted); font-size: 12.5px;">
-                            "Belum ada room. Buat room privat baru atau impor arsip WhatsApp/Telegram."
+                            "Masuk ke chatBelum ada percakapan. Mulai chat langsung, buat room, atau impor arsip WhatsApp/Telegram.aja"
                         </div>
                     }
                 >

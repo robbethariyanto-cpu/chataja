@@ -112,9 +112,9 @@ pub fn LoginPage(state: AppState) -> impl IntoView {
     view! {
         <div class="login-page">
             <div class="login-card">
-                <h1 class="login-title">"Masuk ke Matrix Archive"</h1>
+                <h1 class="login-title">"Masuk ke chataja"</h1>
                 <p class="login-subtitle">
-                    "Akun dibuat oleh administrator server. Semua percakapan privat dienkripsi end-to-end."
+                    "Percakapan seru dan privat, arsip aman, sepenuhnya milik Anda. Semua pesan terenkripsi end-to-end."
                 </p>
 
                 {move || {
