@@ -1,5 +1,6 @@
 pub mod banners;
 pub mod chat_view;
+pub mod device_panel;
 pub mod import_modal;
 pub mod login;
 pub mod sidebar;

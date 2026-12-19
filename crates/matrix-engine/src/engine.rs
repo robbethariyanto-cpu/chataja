@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::rc::Rc;
 
@@ -6,28 +7,36 @@ use gloo_timers::future::TimeoutFuture;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent};
+use matrix_sdk::encryption::LocalTrust;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoomRequest;
+use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request as ToDeviceSendRequest;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
 use matrix_sdk::ruma::events::room::EncryptedFile;
 use matrix_sdk::ruma::events::{
     AnySyncEphemeralRoomEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType,
 };
-use matrix_sdk::ruma::{
-    EventEncryptionAlgorithm, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+use matrix_sdk::ruma::events::room_key_request::{
+    Action, RequestedKeyInfo, ToDeviceRoomKeyRequestEventContent,
 };
+use matrix_sdk::ruma::{
+    DeviceId, EventEncryptionAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedTransactionId, OwnedUserId,
+    RoomId, ToDeviceEventType, UserId,
+};
+use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
+use matrix_sdk::ruma::Raw;
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, SessionMeta, SessionTokens};
 use serde::Deserialize;
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use worker_protocol::{
-    ErrorCode, ImportPhase, ImportSource, ImportedEventDto, ImportedEventKindDto,
-    MessageContentKind, PresenceState, PushEventKind, RequestKind, ResponseData,
-    RoomMembershipKind, RoomSummary, RoomTrustBadge, SessionSummary, SyncConnectionState,
-    SyncStatusDto, TimelineMessageDto, TimelinePage, UserProfileDto, WorkerError,
-    CHAT_MEDIA_MAX_BYTES,
+    DeviceInfoDto, DeviceTrustInput, DeviceTrustState, ErrorCode, ImportPhase, ImportSource,
+    ImportedEventDto, ImportedEventKindDto, MemberWithDevices, MessageContentKind, PresenceState,
+    PushEventKind, RequestKind, ResponseData, RoomMembershipKind, RoomSummary, RoomTrustBadge,
+    SessionSummary, SyncConnectionState, SyncStatusDto, TimelineMessageDto, TimelinePage,
+    UserProfileDto, WorkerError, CHAT_MEDIA_MAX_BYTES,
 };
 
 use crate::error::{map_client_build_error, map_sdk_error, validation_err};
@@ -148,7 +157,7 @@ impl MatrixEngine {
                     .await
             }
 
-            // Tahap 4 & Tahap 5 endpoints (explicit structured error until implemented)
+            // Tahap 4 endpoints (belum diimplementasi)
             RequestKind::RoomSendMedia { .. }
             | RequestKind::MediaUploadCancel { .. }
             | RequestKind::MediaDecrypt { .. } => Err(WorkerError::new(
@@ -157,15 +166,18 @@ impl MatrixEngine {
                 false,
                 None,
             )),
-            RequestKind::RoomMembers { .. }
-            | RequestKind::DeviceList { .. }
-            | RequestKind::DeviceSetTrust { .. }
-            | RequestKind::KeyRequest { .. } => Err(WorkerError::new(
-                ErrorCode::NotImplemented,
-                "Modul verifikasi perangkat akan diaktifkan pada Tahap 5.",
-                false,
-                None,
-            )),
+
+            // Tahap 5 endpoints: verifikasi perangkat & key request
+            RequestKind::RoomMembers { room_id } => self.room_members(&room_id).await,
+            RequestKind::DeviceList { user_ids } => self.device_list(user_ids).await,
+            RequestKind::DeviceSetTrust {
+                user_id,
+                device_id,
+                trust,
+            } => self.device_set_trust(&user_id, &device_id, trust).await,
+            RequestKind::KeyRequest { room_id, event_id } => {
+                self.key_request(&room_id, &event_id).await
+            }
         }
     }
 
@@ -880,6 +892,331 @@ async fn find_existing_dm(
             avatar_mxc: profile.avatar_url.map(|u| u.to_string()),
         }))
     }
+
+    // --- Tahap 5: Verifikasi Perangkat & Key Request ---
+
+    async fn room_members(&self, room_id: &str) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client()?;
+        let rid = RoomId::parse(room_id.trim()).map_err(|_| {
+            validation_err(format!("Format Room ID tidak valid: {room_id}"))
+        })?;
+        let room = client.get_room(&rid).ok_or_else(|| {
+            WorkerError::new(
+                ErrorCode::NotFound,
+                format!("Room {room_id} tidak ditemukan di state lokal."),
+                false,
+                None,
+            )
+        })?;
+
+        let members = room
+            .members(RoomMemberships::ACTIVE)
+            .await
+            .map_err(|e| map_sdk_error(&e))?;
+
+        let own_device_id = client.device_id().map(|d| d.to_string());
+
+        let mut result = Vec::with_capacity(members.len());
+        for member in members {
+            let user_id = member.user_id().to_string();
+            let display_name = member.display_name().map(|d| d.to_string());
+
+            let user_devices = client
+                .encryption()
+                .get_user_devices(member.user_id())
+                .await
+                .map_err(|e| map_sdk_error(&e))?;
+
+            let mut devices = Vec::new();
+            for device in user_devices.devices() {
+                let device_id = device.device_id().to_string();
+                let device_display_name = device.display_name().map(|d| d.to_string());
+                let fingerprint = device
+                    .ed25519_key()
+                    .map(|k| format_fingerprint(&k.to_base64()));
+                let trust_state = map_device_trust_state(device.is_verified(), device.local_trust_state());
+                let is_current = own_device_id.as_deref() == Some(device_id.as_str());
+
+                devices.push(DeviceInfoDto {
+                    user_id: user_id.clone(),
+                    device_id,
+                    display_name: device_display_name,
+                    ed25519_fingerprint: fingerprint,
+                    trust_state,
+                    is_current_device: is_current,
+                });
+            }
+
+            result.push(MemberWithDevices {
+                user_id,
+                display_name,
+                devices,
+            });
+        }
+
+        Ok(ResponseData::RoomMembers(result))
+    }
+
+    async fn device_list(
+        &self,
+        user_ids: Vec<String>,
+    ) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client();
+        let client = client?;
+
+        let own_device_id = client.device_id().map(|d| d.to_string());
+        let mut result = Vec::with_capacity(user_ids.len());
+
+        for raw_uid in user_ids {
+            let uid = UserId::parse(raw_uid.trim()).map_err(|_| {
+                validation_err(format!("Format User ID tidak valid: {raw_uid}"))
+            })?;
+
+            let user_devices = client
+                .encryption()
+                .get_user_devices(&uid)
+                .await
+                .map_err(|e| map_sdk_error(&e))?;
+
+            for device in user_devices.devices() {
+                let device_id = device.device_id().to_string();
+                let device_display_name = device.display_name().map(|d| d.to_string());
+                let fingerprint = device
+                    .ed25519_key()
+                    .map(|k| format_fingerprint(&k.to_base64()));
+                let trust_state = map_device_trust_state(device.is_verified(), device.local_trust_state());
+                let is_current = own_device_id.as_deref() == Some(device_id.as_str());
+
+                result.push(DeviceInfoDto {
+                    user_id: uid.to_string(),
+                    device_id,
+                    display_name: device_display_name,
+                    ed25519_fingerprint: fingerprint,
+                    trust_state,
+                    is_current_device: is_current,
+                });
+            }
+        }
+
+        Ok(ResponseData::Devices(result))
+    }
+
+    async fn device_set_trust(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        trust: DeviceTrustInput,
+    ) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client()?;
+        let uid = UserId::parse(user_id.trim()).map_err(|_| {
+            validation_err(format!("Format User ID tidak valid: {user_id}"))
+        })?;
+        let did = DeviceId::parse(device_id.trim()).map_err(|_| {
+            validation_err(format!("Format Device ID tidak valid: {device_id}"))
+        })?;
+
+        let target_trust = match trust {
+            DeviceTrustInput::Verified => LocalTrust::Verified,
+            DeviceTrustInput::Blacklisted => LocalTrust::BlackListed,
+            DeviceTrustInput::Unset => LocalTrust::Unset,
+        };
+
+        let device = client
+            .encryption()
+            .get_device(&uid, &did)
+            .await
+            .map_err(|e| map_sdk_error(&e))?
+            .ok_or_else(|| {
+                WorkerError::new(
+                    ErrorCode::NotFound,
+                    format!("Perangkat {device_id} milik {user_id} tidak ditemukan."),
+                    false,
+                    None,
+                )
+            })?;
+
+        device
+            .set_local_trust(target_trust)
+            .await
+            .map_err(|e| map_sdk_error(&e))?;
+
+        // Pancarkan perubahan trust agar UI refresh panel + RoomList (badge trust).
+        let affected_room_ids: Vec<String> = client
+            .rooms()
+            .iter()
+            .map(|r| r.room_id().to_string())
+            .collect();
+        (self.push)(PushEventKind::DeviceTrustChanged {
+            user_id: user_id.to_string(),
+            device_id: device_id.to_string(),
+            trust: map_local_trust(target_trust),
+            affected_room_ids,
+        });
+
+        // Refresh RoomList agar badge trust room ter-update.
+        let rooms = build_room_summaries(&client).await?;
+        (self.push)(PushEventKind::RoomsUpdated(rooms));
+
+        Ok(ResponseData::Ack {})
+    }
+
+    async fn key_request(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client()?;
+        let room = get_joined_or_known_room(&client, room_id)?;
+
+        // Key request bersifat lintas room — tidak diblokir oleh read-only.
+        let (session_id, sender_key, _algorithm, sender_user_id) =
+            self.extract_key_request_info(&room, event_id).await?;
+
+        let own_device_id = client
+            .device_id()
+            .ok_or_else(|| validation_err("Tidak dapat mendapatkan device ID milik klien."))?;
+
+        let requesting_device_id = OwnedDeviceId::from(own_device_id.to_string());
+        let request_id = OwnedTransactionId::new();
+
+        let requested_key_info = RequestedKeyInfo::new(
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            room.room_id().to_owned(),
+            sender_key,
+            session_id,
+        );
+
+        let content = ToDeviceRoomKeyRequestEventContent::new(
+            Action::Request,
+            Some(requested_key_info),
+            requesting_device_id.clone(),
+            request_id.clone(),
+        );
+
+        let raw_content = Raw::new(&content).map_err(|e| {
+            validation_err(format!("Gagal serialize key request content: {e}"))
+        })?;
+
+        let mut messages = BTreeMap::new();
+        let sender_uid = UserId::parse(&sender_user_id).map_err(|_| {
+            validation_err(format!("Format user ID pengirim tidak valid: {sender_user_id}"))
+        })?;
+        let mut device_map = BTreeMap::new();
+        device_map.insert(DeviceIdOrAllDevices::AllDevices, raw_content.cast());
+        messages.insert(sender_uid.to_owned(), device_map);
+
+        let request = ToDeviceSendRequest::new_raw(
+            ToDeviceEventType::RoomKeyRequest,
+            request_id,
+            messages,
+        );
+
+        client.send(request).await.map_err(|e| map_sdk_error(&e))?;
+
+        Ok(ResponseData::Ack {})
+    }
+
+    /// Ekstrak (session_id, sender_key, algorithm, sender_user_id) dari event terenkripsi.
+    /// Coba load_or_fetch_event() dulu, fallback parse raw JSON m.room.encrypted.
+    async fn extract_key_request_info(
+        &self,
+        room: &Room,
+        event_id: &str,
+    ) -> Result<(String, String, String, String), WorkerError> {
+        // Primary: load_or_fetch_event() (store lokal + jaringan fallback)
+        if let Ok(ev) = room.load_or_fetch_event(event_id).await {
+            if let Some(info) = ev.encryption_info() {
+                let session_id = info.session_id.clone().unwrap_or_default();
+                let sender_key = match &info.algorithm_info {
+                    matrix_sdk::ruma::events::room::encryption::AlgorithmInfo::MegolmV1AesSha2 {
+                        curve25519_key, ..
+                    } => curve25519_key.clone(),
+                    _ => String::new(),
+                };
+                let sender_user_id = ev.sender().to_string();
+                if !session_id.is_empty() && !sender_key.is_empty() {
+                    return Ok((
+                        session_id,
+                        sender_key,
+                        "m.megolm.v1.aes-sha2".to_string(),
+                        sender_user_id,
+                    ));
+                }
+            }
+        }
+
+        // Terakhir: parse raw JSON m.room.encrypted dari raw event
+        let raw_json = ev_raw_json(room, event_id).await?;
+        let val: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| {
+            validation_err(format!("Gagal parse event JSON: {e}"))
+        })?;
+        let content = val.get("content").and_then(|c| c.as_object()).ok_or_else(|| {
+            validation_err("Event tidak memiliki content.")
+        })?;
+        let session_id = content
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sender_key = content
+            .get("sender_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sender_user_id = val
+            .get("sender")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if session_id.is_empty() || sender_key.is_empty() {
+            return Err(validation_err(format!(
+                "Event {event_id} tidak memiliki encryption info yang cukup untuk key request."
+            )));
+        }
+
+        Ok((
+            session_id,
+            sender_key,
+            "m.megolm.v1.aes-sha2".to_string(),
+            sender_user_id,
+        ))
+    }
+}
+
+/// Map matrix_sdk LocalTrust -> worker_protocol DeviceTrustState (untuk push event DeviceTrustChanged).
+fn map_local_trust(trust: LocalTrust) -> DeviceTrustState {
+    match trust {
+        LocalTrust::Verified => DeviceTrustState::VerifiedLocal,
+        LocalTrust::BlackListed => DeviceTrustState::Blacklisted,
+        LocalTrust::Unset | LocalTrust::Ignored => DeviceTrustState::Unverified,
+    }
+}
+
+/// Map (is_verified, local_trust) -> DeviceTrustState dengan prioritas:
+/// BlackListed > VerifiedLocal > VerifiedCrossSigned > Unverified.
+fn map_device_trust_state(is_verified: bool, local_trust: LocalTrust) -> DeviceTrustState {
+    if local_trust == LocalTrust::BlackListed {
+        return DeviceTrustState::Blacklisted;
+    }
+    if local_trust == LocalTrust::Verified {
+        return DeviceTrustState::VerifiedLocal;
+    }
+    if is_verified {
+        return DeviceTrustState::VerifiedCrossSigned;
+    }
+    DeviceTrustState::Unverified
+}
+
+/// Ambil raw JSON event dari room (fallback untuk key request).
+async fn ev_raw_json(room: &Room, event_id: &str) -> Result<String, WorkerError> {
+    if let Ok(ev) = room.load_or_fetch_event(event_id).await {
+        let raw_val = ev.raw().json().get().to_string();
+        return Ok(raw_val);
+    }
+    Err(validation_err(format!(
+        "Tidak dapat mengambil raw event {event_id}."
+    )))
 }
 
 async fn ensure_room_encrypted(room: &Room) -> Result<(), WorkerError> {

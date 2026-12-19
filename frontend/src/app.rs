@@ -206,6 +206,13 @@ fn handle_push_event(state: &AppState, evt: PushEventKind) {
         }
         PushEventKind::UploadProgress { .. }
         | PushEventKind::DecryptProgress { .. }
-        | PushEventKind::DeviceTrustChanged { .. } => {}
+        | PushEventKind::DeviceTrustChanged {
+            user_id,
+            device_id,
+            trust,
+            affected_room_ids,
+        } => {
+            state.handle_device_trust_changed(&user_id, &device_id, trust, affected_room_ids);
+        }
     }
 }

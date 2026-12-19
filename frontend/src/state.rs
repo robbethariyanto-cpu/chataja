@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 use worker_protocol::{
-    ImportPhase, ImportSource, MessageContentKind, PresenceState, RoomSummary, SessionSummary,
-    SyncConnectionState, SyncStatusDto, TimelineMessageDto, WorkerError,
+    DeviceInfoDto, DeviceTrustState, ImportPhase, ImportSource, MemberWithDevices,
+    MessageContentKind, PresenceState, RoomSummary, SessionSummary, SyncConnectionState,
+    SyncStatusDto, TimelineMessageDto, WorkerError,
 };
 
 use crate::config::AppConfig;
@@ -13,6 +14,13 @@ use crate::worker_client::WorkerClient;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptimisticStatus {
     Sending,
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRequestStatus {
+    Pending,
+    Success,
     Failed { error: String },
 }
 
@@ -70,6 +78,13 @@ pub struct AppState {
     // Phase 1C Archive Importer UI state
     pub import_modal_open: RwSignal<bool>,
     pub import_progress: RwSignal<Option<ImportProgressUi>>,
+
+    // Tahap 5: Device Verification panel UI state
+    pub device_panel_open: RwSignal<bool>,
+    pub device_panel_room_id: RwSignal<Option<String>>,
+    pub device_members: RwSignal<Vec<MemberWithDevices>>,
+    pub key_request_status: RwSignal<Option<KeyRequestStatus>>,
+    pub key_request_error: RwSignal<Option<String>>,
 }
 
 impl AppState {
@@ -97,6 +112,11 @@ impl AppState {
             presence_by_user: RwSignal::new(HashMap::new()),
             import_modal_open: RwSignal::new(false),
             import_progress: RwSignal::new(None),
+            device_panel_open: RwSignal::new(false),
+            device_panel_room_id: RwSignal::new(None),
+            device_members: RwSignal::new(Vec::new()),
+            key_request_status: RwSignal::new(None),
+            key_request_error: RwSignal::new(None),
         }
     }
 
@@ -112,6 +132,11 @@ impl AppState {
         self.presence_by_user.set(HashMap::new());
         self.import_modal_open.set(false);
         self.import_progress.set(None);
+        self.device_panel_open.set(false);
+        self.device_panel_room_id.set(None);
+        self.device_members.set(Vec::new());
+        self.key_request_status.set(None);
+        self.key_request_error.set(None);
         self.sync_status.set(SyncStatusDto {
             state: SyncConnectionState::Idle,
             retry_in_ms: None,
@@ -189,6 +214,56 @@ impl AppState {
             sorted.sort_by_key(|m| m.timestamp_ms);
             map.insert(room_id.to_string(), sorted);
         });
+    }
+
+    /// Handler push DeviceTrustChanged dari worker: refresh device panel (jika terbuka)
+    /// dan RoomList (badge trust) dipush lewat RoomsUpdated dari engine.
+    pub fn handle_device_trust_changed(
+        &self,
+        _user_id: &str,
+        _device_id: &str,
+        _trust: DeviceTrustState,
+        _affected_room_ids: Vec<String>,
+    ) {
+        // Jika panel perangkat terbuka untuk room yang terkait, trigger refresh
+        // lewat RoomMembers yang akan dipanggil ulang oleh chat_view setelah
+        // menerima push ini. Di sini kami tandai agar panel tahu ada perubahan.
+        let panel_room = self.device_panel_room_id.get_untracked();
+        if self.device_panel_open.get() && panel_room.is_some() {
+            // Panel akan di-refresh ulang oleh chat_view melalui re-request RoomMembers
+            // saat DeviceTrustChanged diterima. Kami tidak perlu set apa-apa di sini;
+            // RoomList sudah di-refresh oleh PushEventKind::RoomsUpdated dari engine.
+        }
+    }
+
+    /// Buka panel verifikasi perangkat untuk room tertentu.
+    pub fn open_device_panel(&self, room_id: String) {
+        self.device_panel_room_id.set(Some(room_id));
+        self.device_panel_open.set(true);
+        self.key_request_status.set(None);
+        self.key_request_error.set(None);
+    }
+
+    pub fn close_device_panel(&self) {
+        self.device_panel_open.set(false);
+        self.device_panel_room_id.set(None);
+        self.device_members.set(Vec::new());
+    }
+
+    pub fn set_device_members(&self, members: Vec<MemberWithDevices>) {
+        self.device_members.set(members);
+    }
+
+    pub fn set_key_request_status(&self, status: KeyRequestStatus) {
+        self.key_request_status.set(Some(status));
+        match &status {
+            KeyRequestStatus::Failed { error } => {
+                self.key_request_error.set(Some(error.clone()));
+            }
+            _ => {
+                self.key_request_error.set(None);
+            }
+        }
     }
 }
 

@@ -3,10 +3,11 @@ use leptos::prelude::*;
 use uuid::Uuid;
 use worker_protocol::{MessageContentKind, RequestKind, ResponseData};
 
+use crate::components::device_panel::DevicePanel;
 use crate::components::trust_badge_info;
 use crate::state::{
-    format_datetime_dmy_hm, format_time_hhmm, import_source_label, AppState, OptimisticMessage,
-    OptimisticStatus,
+    format_datetime_dmy_hm, format_time_hhmm, import_source_label, AppState, KeyRequestStatus,
+    OptimisticMessage, OptimisticStatus,
 };
 use crate::tab_leader::TabRole;
 
@@ -29,6 +30,10 @@ pub fn ChatView(state: AppState) -> impl IntoView {
     let backfill_busy = RwSignal::new(false);
     let typing_active = RwSignal::new(false);
     let typing_gen = RwSignal::new(0u64);
+
+    // Tahap 5: Device Panel + Key Request state
+    let show_device_panel = RwSignal::new(false);
+    let key_request_event_id = RwSignal::new(Option::<(String, String)>::None);
 
     Effect::new(move |_| {
         let _ = selected_room_sig.get();
@@ -225,6 +230,7 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                 let rid_timeline = room.room_id.clone();
                 let rid_opt = room.room_id.clone();
                 let rid_typing = room.room_id.clone();
+                let rid_keyrequest = room.room_id.clone();
 
                 let send_btn = send_message.clone();
                 let send_key = send_message.clone();
@@ -276,6 +282,22 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                         </button>
                                     </form>
                                 })}
+
+                                {move || {
+                                    let s = state.clone();
+                                    let rid = room.room_id.clone();
+                                    view! {
+                                        <button
+                                            class="btn-secondary btn-sm"
+                                            on:click=move |_| {
+                                                state.open_device_panel(rid.clone());
+                                                show_device_panel.set(true);
+                                            }
+                                        >
+                                            "Perangkat & Verifikasi"
+                                        </button>
+                                    }
+                                }}
 
                                 {move || {
                                     let rid_l = rid_leave.clone();
@@ -447,6 +469,17 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                                 }.into_any(),
                                                 MessageContentKind::UnableToDecrypt { reason } => view! {
                                                     <div class="msg-bubble msg-decrypt-warn">{reason}</div>
+                                                    <button
+                                                        class="btn-secondary btn-sm"
+                                                        on:click=move |_| {
+                                                            key_request_event_id.set(Some((
+                                                                rid_keyrequest.clone(),
+                                                                msg.event_id.clone(),
+                                                            )));
+                                                        }
+                                                    >
+                                                        "Minta Kunci Ulang"
+                                                    </button>
                                                 }.into_any(),
                                                 MessageContentKind::Media { body, file_name, mime_type, .. } => view! {
                                                     <div class="msg-bubble">
@@ -596,6 +629,56 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                 }.into_any()
             }}
         </main>
+
+        {move || {
+            if show_device_panel.get() {
+                view! {
+                    <DevicePanel state=state.clone() />
+                }.into_any()
+            } else {
+                view! { <div></div> }.into_any()
+            }
+        }}
+
+        // Effect: tangani KeyRequest dari tombol "Minta Kunci Ulang" pada UnableToDecrypt.
+        // Setelah sukses, panggil RoomSelect ulang agar event yang sebelumnya
+        // UnableToDecrypt dicoba dekripsi lagi di sync berikutnya.
+        Effect::new(move |_| {
+            if let Some((room_id, event_id)) = key_request_event_id.get() {
+                let s = state.clone();
+                let rid = room_id.clone();
+                let eid = event_id.clone();
+                leptos::task::spawn_local(async move {
+                    match s
+                        .worker
+                        .request(RequestKind::KeyRequest {
+                            room_id: rid.clone(),
+                            event_id: eid.clone(),
+                        })
+                        .await
+                    {
+                        Ok(ResponseData::Ack {}) => {
+                            s.set_key_request_status(KeyRequestStatus::Success);
+                            // Panggil RoomSelect ulang untuk memicu refresh timeline
+                            // dan mencoba dekripsi ulang event yang gagal sebelumnya.
+                            let _ = s
+                                .worker
+                                .request(RequestKind::RoomSelect {
+                                    room_id: rid,
+                                    limit: 50,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            s.set_key_request_status(KeyRequestStatus::Failed {
+                                error: err.message,
+                            });
+                        }
+                    }
+                    key_request_event_id.set(None);
+                });
+            }
+        });
     }
 }
 
