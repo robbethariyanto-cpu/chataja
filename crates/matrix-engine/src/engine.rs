@@ -18,7 +18,7 @@ use matrix_sdk::ruma::{
     EventEncryptionAlgorithm, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
 };
 use matrix_sdk::store::RoomLoadSettings;
-use matrix_sdk::{Client, EncryptionState, Room, SessionMeta, SessionTokens};
+use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, SessionMeta, SessionTokens};
 use serde::Deserialize;
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
@@ -211,7 +211,7 @@ impl MatrixEngine {
 
         client
             .matrix_auth()
-            .restore_session(session, RoomLoadSettings::default())
+            .restore_session(session, RoomLoadSettings::All)
             .await
             .map_err(|e| map_sdk_error(&e))?;
 
@@ -428,43 +428,53 @@ impl MatrixEngine {
     }
 
     async fn room_create(
-        &self,
-        name: String,
-        topic: Option<String>,
-        invite_user_ids: Vec<String>,
-        is_direct: bool,
-    ) -> Result<ResponseData, WorkerError> {
-        let client = self.require_client()?;
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() && !is_direct {
-            return Err(validation_err("Nama room tidak boleh kosong."));
-        }
+    &self,
+    name: String,
+    topic: Option<String>,
+    invite_user_ids: Vec<String>,
+    is_direct: bool,
+) -> Result<ResponseData, WorkerError> {
+    let client = self.require_client()?;
 
-        let mut invite: Vec<OwnedUserId> = Vec::with_capacity(invite_user_ids.len());
-        for raw_uid in invite_user_ids {
-            let trimmed = raw_uid.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let uid = UserId::parse(trimmed)
-                .map_err(|_| validation_err(format!("Format Matrix User ID tidak valid: {trimmed}")))?;
-            invite.push(uid);
+    // Parse invite IDs
+    let mut invite: Vec<OwnedUserId> = Vec::with_capacity(invite_user_ids.len());
+    for raw_uid in &invite_user_ids {
+        let trimmed = raw_uid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let uid = UserId::parse(trimmed).map_err(|_| {
+            validation_err(format!("Format Matrix User ID tidak valid: {trimmed}"))
+        })?;
+        invite.push(uid);
+    }
+
+    // DM flow: require exactly 1 invite target, dedupe existing DM, use TrustedPrivateChat
+    if is_direct {
+        if invite.len() != 1 {
+            return Err(validation_err(
+                "Chat Langsung (DM) membutuhkan tepat satu Matrix ID tujuan.",
+            ));
+        }
+        let target = invite[0].clone();
+        let own_uid = client
+            .user_id()
+            .ok_or_else(|| validation_err("Sesi Matrix tidak memiliki user_id."))?
+            .to_owned();
+
+        // Cari room DM 1:1 yang sudah ada dengan target ini
+        if let Some(existing) = Self::find_existing_dm(&client, &own_uid, &target).await {
+            let summary = summarize_room(&existing).await;
+            return Ok(ResponseData::RoomCreated(summary));
         }
 
         let mut req = CreateRoomRequest::new();
-        if !trimmed_name.is_empty() {
-            req.name = Some(trimmed_name.to_string());
-        }
-        if let Some(t) = topic {
-            let t = t.trim().to_string();
-            if !t.is_empty() {
-                req.topic = Some(t);
-            }
-        }
-        req.invite = invite;
-        req.is_direct = is_direct;
+        req.name = None; // DM biasanya tanpa nama; Synapse pakai display name target
+        req.topic = None;
+        req.invite = vec![target.clone()];
+        req.is_direct = true;
         req.preset = Some(
-            matrix_sdk::ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat,
+            matrix_sdk::ruma::api::client::room::create_room::v3::RoomPreset::TrustedPrivateChat,
         );
 
         let room = client
@@ -473,8 +483,37 @@ impl MatrixEngine {
             .map_err(|e| map_sdk_error(&e))?;
 
         let summary = summarize_room(&room).await;
-        Ok(ResponseData::RoomCreated(summary))
+        return Ok(ResponseData::RoomCreated(summary));
     }
+
+    // Regular group room flow (seperti sebelumnya)
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(validation_err("Nama room tidak boleh kosong."));
+    }
+
+    let mut req = CreateRoomRequest::new();
+    req.name = Some(trimmed_name.to_string());
+    if let Some(t) = topic {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            req.topic = Some(t);
+        }
+    }
+    req.invite = invite;
+    req.is_direct = false;
+    req.preset = Some(
+        matrix_sdk::ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat,
+    );
+
+    let room = client
+        .create_room(req)
+        .await
+        .map_err(|e| map_sdk_error(&e))?;
+
+    let summary = summarize_room(&room).await;
+    Ok(ResponseData::RoomCreated(summary))
+}
 
     async fn import_create_room(
         &self,
@@ -692,6 +731,37 @@ impl MatrixEngine {
         Ok(ResponseData::Rooms(rooms))
     }
 
+async fn find_existing_dm(
+    client: &Client,
+    own_uid: &OwnedUserId,
+    target: &OwnedUserId,
+) -> Option<Room> {
+    for room in client.rooms() {
+        if room.state() != matrix_sdk::RoomState::Joined {
+            continue;
+        }
+        if !room.is_direct().await.unwrap_or(false) {
+            continue;
+        }
+        // Cek apakah member aktif hanya own_uid + target
+        let Ok(members) = room.members(RoomMemberships::ACTIVE).await else {
+            continue;
+        };
+        let mut ids: Vec<OwnedUserId> = members.into_iter().map(|m| m.user_id().to_owned()).collect();
+        ids.sort_by_key(|u| u.to_string());
+        ids.dedup();
+
+        let mut expected = vec![own_uid.to_owned(), target.to_owned()];
+        expected.sort_by_key(|u| u.to_string());
+        expected.dedup();
+
+        if ids == expected {
+            return Some(room);
+        }
+    }
+    None
+}
+
     async fn room_leave(&self, room_id: &str) -> Result<ResponseData, WorkerError> {
         let client = self.require_client()?;
         let room = get_joined_or_known_room(&client, room_id)?;
@@ -907,15 +977,25 @@ fn get_joined_or_known_room(client: &Client, room_id: &str) -> Result<Room, Work
 
 async fn build_room_summaries(client: &Client) -> Result<Vec<RoomSummary>, WorkerError> {
     let mut summaries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
     for room in client.rooms() {
         let state = room.state();
         if matches!(
             state,
             matrix_sdk::RoomState::Joined | matrix_sdk::RoomState::Invited
         ) {
+            seen.insert(room.room_id().to_string());
             summaries.push(summarize_room(&room).await);
         }
     }
+
+    for room in client.invited_rooms() {
+        if seen.insert(room.room_id().to_string()) {
+            summaries.push(summarize_room(&room).await);
+        }
+    }
+
     summaries.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
     Ok(summaries)
 }

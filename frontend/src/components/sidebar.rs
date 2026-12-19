@@ -22,6 +22,11 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
     let create_error = RwSignal::new(Option::<String>::None);
     let joining_room_id = RwSignal::new(Option::<String>::None);
 
+    let show_dm_modal = RwSignal::new(false);
+    let dm_target = RwSignal::new(String::new());
+    let dm_loading = RwSignal::new(false);
+    let dm_error = RwSignal::new(Option::<String>::None);
+
     let on_logout = {
         let state = state.clone();
         move |_| {
@@ -161,6 +166,82 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
         }
     };
 
+    let on_dm_submit = {
+    let state = state.clone();
+    move |ev: web_sys::SubmitEvent| {
+        ev.prevent_default();
+        if dm_loading.get_untracked() {
+            return;
+        }
+        let raw = dm_target.get_untracked();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            dm_error.set(Some("Masukkan Matrix ID tujuan, mis. @bob:domain".to_string()));
+            return;
+        }
+        // Jika user hanya mengetik "bob", otomatis tambahkan @ dan domain homeserver
+        let full_id = if trimmed.starts_with('@') && trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            let domain = state
+                .session
+                .get_untracked()
+                .map(|s| {
+                    s.user_id
+                        .split_once(':')
+                        .map(|(_, d)| d.to_string())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            if trimmed.starts_with('@') {
+                format!("{trimmed}:{domain}")
+            } else {
+                format!("@{trimmed}:{domain}")
+            }
+        };
+
+        dm_loading.set(true);
+        dm_error.set(None);
+        let s = state.clone();
+        leptos::task::spawn_local(async move {
+            match s
+                .worker
+                .request(RequestKind::RoomCreate {
+                    name: String::new(),
+                    topic: None,
+                    invite_user_ids: vec![full_id.clone()],
+                    is_direct: true,
+                })
+                .await
+            {
+                Ok(ResponseData::RoomCreated(summary)) => {
+                    let new_id = summary.room_id.clone();
+                    s.rooms.update(|list| {
+                        list.retain(|r| r.room_id != new_id);
+                        list.insert(0, summary);
+                    });
+                    s.selected_room_id.set(Some(new_id.clone()));
+                    show_dm_modal.set(false);
+                    dm_target.set(String::new());
+                    if let Ok(ResponseData::RoomTimeline(page)) = s
+                        .worker
+                        .request(RequestKind::RoomSelect {
+                            room_id: new_id,
+                            limit: 50,
+                        })
+                        .await
+                    {
+                        s.replace_room_timeline(&page.room_id, page.messages, page.prev_batch);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => dm_error.set(Some(err.message)),
+            }
+            dm_loading.set(false);
+        });
+    }
+};
+
     view! {
         <aside class="sidebar">
             <div class="sidebar-header">
@@ -214,24 +295,34 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
             </div>
 
             <div class="sidebar-actions">
-                <button
-                    class="btn-primary btn-sm"
-                    style="flex: 1;"
-                    disabled=move || tab_role_sig.get() != TabRole::Leader
-                    on:click=move |_| {
-                        create_error.set(None);
-                        show_create_modal.set(true);
-                    }
-                >
-                    "+ Room Baru"
-                </button>
-                <button
-                    class="btn-secondary btn-sm"
-                    on:click=move |_| import_modal_sig.set(true)
-                >
-                    "Impor Arsip"
-                </button>
-            </div>
+    <button
+        class="btn-primary btn-sm"
+        style="flex: 1;"
+        disabled=move || tab_role_sig.get() != TabRole::Leader
+        on:click=move |_| {
+            dm_error.set(None);
+            show_dm_modal.set(true);
+        }
+    >
+        "+ Chat"
+    </button>
+    <button
+        class="btn-secondary btn-sm"
+        disabled=move || tab_role_sig.get() != TabRole::Leader
+        on:click=move |_| {
+            create_error.set(None);
+            show_create_modal.set(true);
+        }
+    >
+        "+ Room"
+    </button>
+    <button
+        class="btn-secondary btn-sm"
+        on:click=move |_| import_modal_sig.set(true)
+    >
+        "Impor"
+    </button>
+</div>
 
             <div class="room-list">
                 <Show when=move || {
@@ -417,6 +508,55 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                     }
                 })
             }}
+            {move || {
+    show_dm_modal.get().then(|| {
+        let submit = on_dm_submit.clone();
+        view! {
+            <div class="modal-backdrop">
+                <div class="modal-card">
+                    <h3 class="modal-title">"Chat Langsung (DM)"</h3>
+                    <p class="form-hint" style="margin-bottom: 12px;">
+                        "Masukkan Matrix ID tujuan. Room DM 1:1 E2EE akan dibuka (atau dipakai ulang jika sudah pernah ada)."
+                    </p>
+                    {move || dm_error.get().map(|e| view! {
+                        <div class="error-box">{e}</div>
+                    })}
+                    <form on:submit=submit>
+                        <div class="form-group">
+                            <label class="form-label">"Matrix ID Tujuan"</label>
+                            <input
+                                type="text"
+                                placeholder="@bob:matrix.mydigitalshop.my.id atau bob"
+                                prop:value=move || dm_target.get()
+                                on:input=move |ev| dm_target.set(event_target_value(&ev))
+                                required=true
+                            />
+                            <div class="form-hint">
+                                "Boleh hanya username (mis. bob) — domain homeserver akan ditambahkan otomatis."
+                            </div>
+                        </div>
+                        <div class="modal-actions">
+                            <button
+                                type="button"
+                                class="btn-secondary"
+                                on:click=move |_| show_dm_modal.set(false)
+                            >
+                                "Batal"
+                            </button>
+                            <button
+                                type="submit"
+                                class="btn-primary"
+                                disabled=move || dm_loading.get()
+                            >
+                                {move || if dm_loading.get() { "Membuka..." } else { "Mulai Chat" }}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        }
+    })
+}}
         </aside>
     }
 }
