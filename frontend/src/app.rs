@@ -205,8 +205,8 @@ fn handle_push_event(state: &AppState, evt: PushEventKind) {
             state.session_expired_error.set(Some(error));
         }
         PushEventKind::UploadProgress { .. }
-        | PushEventKind::DecryptProgress { .. }
-        | PushEventKind::DeviceTrustChanged {
+        | PushEventKind::DecryptProgress { .. } => {}
+        PushEventKind::DeviceTrustChanged {
             user_id,
             device_id,
             trust,

@@ -20,6 +20,28 @@ pub fn map_sdk_error(err: &SdkError) -> WorkerError {
     }
 }
 
+/// Map `matrix_sdk::Error` (CryptoStoreError/OlmError variant) ke WorkerError.
+/// Digunakan untuk operasi crypto store seperti get_device / set_local_trust yang
+/// langsung mengembalikan CryptoStoreError, bukan SdkError.
+pub fn map_crypto_store_error(err: &matrix_sdk::Error) -> WorkerError {
+    match err {
+        matrix_sdk::Error::CryptoStoreError(_) | matrix_sdk::Error::OlmError(_) => {
+            WorkerError::new(
+                ErrorCode::CryptoStoreError,
+                format!("Gagal mengakses penyimpanan kunci E2EE di browser: {err}"),
+                false,
+                None,
+            )
+        }
+        _ => WorkerError::new(
+            ErrorCode::InternalError,
+            format!("Kesalahan Matrix SDK: {err}"),
+            true,
+            None,
+        ),
+    }
+}
+
 pub fn map_client_build_error(err: &ClientBuildError) -> WorkerError {
     let msg = err.to_string();
     if msg.to_lowercase().contains("indexeddb") {

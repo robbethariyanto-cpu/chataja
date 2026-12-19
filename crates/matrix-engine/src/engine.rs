@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::rc::Rc;
 
 use gloo_timers::future::TimeoutFuture;
@@ -16,16 +15,17 @@ use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventConte
 use matrix_sdk::ruma::events::room::EncryptedFile;
 use matrix_sdk::ruma::events::{
     AnySyncEphemeralRoomEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType,
+    ToDeviceEventType,
 };
 use matrix_sdk::ruma::events::room_key_request::{
     Action, RequestedKeyInfo, ToDeviceRoomKeyRequestEventContent,
 };
 use matrix_sdk::ruma::{
-    DeviceId, EventEncryptionAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedTransactionId, OwnedUserId,
-    RoomId, ToDeviceEventType, UserId,
+    EventEncryptionAlgorithm, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId,
+    OwnedUserId, RoomId, UserId,
 };
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
-use matrix_sdk::ruma::Raw;
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, SessionMeta, SessionTokens};
 use serde::Deserialize;
@@ -39,7 +39,7 @@ use worker_protocol::{
     UserProfileDto, WorkerError, CHAT_MEDIA_MAX_BYTES,
 };
 
-use crate::error::{map_client_build_error, map_sdk_error, validation_err};
+use crate::error::{map_client_build_error, map_crypto_store_error, map_http_error, map_sdk_error, validation_err};
 use crate::session_store::{
     clear_session, load_session, save_session, update_sync_token, PersistedSessionRecord,
 };
@@ -1011,9 +1011,7 @@ async fn find_existing_dm(
         let uid = UserId::parse(user_id.trim()).map_err(|_| {
             validation_err(format!("Format User ID tidak valid: {user_id}"))
         })?;
-        let did = DeviceId::parse(device_id.trim()).map_err(|_| {
-            validation_err(format!("Format Device ID tidak valid: {device_id}"))
-        })?;
+        let did = OwnedDeviceId::from(device_id.trim().to_string());
 
         let target_trust = match trust {
             DeviceTrustInput::Verified => LocalTrust::Verified,
@@ -1025,7 +1023,7 @@ async fn find_existing_dm(
             .encryption()
             .get_device(&uid, &did)
             .await
-            .map_err(|e| map_sdk_error(&e))?
+            .map_err(|e| map_crypto_store_error(&e))?
             .ok_or_else(|| {
                 WorkerError::new(
                     ErrorCode::NotFound,
@@ -1038,7 +1036,7 @@ async fn find_existing_dm(
         device
             .set_local_trust(target_trust)
             .await
-            .map_err(|e| map_sdk_error(&e))?;
+            .map_err(|e| map_crypto_store_error(&e))?;
 
         // Pancarkan perubahan trust agar UI refresh panel + RoomList (badge trust).
         let affected_room_ids: Vec<String> = client
@@ -1077,7 +1075,7 @@ async fn find_existing_dm(
             .ok_or_else(|| validation_err("Tidak dapat mendapatkan device ID milik klien."))?;
 
         let requesting_device_id = OwnedDeviceId::from(own_device_id.to_string());
-        let request_id = OwnedTransactionId::new();
+        let request_id = OwnedTransactionId::from(Uuid::new_v4().to_string());
 
         let requested_key_info = RequestedKeyInfo::new(
             EventEncryptionAlgorithm::MegolmV1AesSha2,
@@ -1111,7 +1109,7 @@ async fn find_existing_dm(
             messages,
         );
 
-        client.send(request).await.map_err(|e| map_sdk_error(&e))?;
+        client.send(request).await.map_err(|e| map_http_error(&e))?;
 
         Ok(ResponseData::Ack {})
     }
@@ -1123,24 +1121,42 @@ async fn find_existing_dm(
         room: &Room,
         event_id: &str,
     ) -> Result<(String, String, String, String), WorkerError> {
+        let eid = OwnedEventId::parse(event_id).map_err(|_| {
+            validation_err(format!("Format Event ID tidak valid: {event_id}"))
+        })?;
+
         // Primary: load_or_fetch_event() (store lokal + jaringan fallback)
-        if let Ok(ev) = room.load_or_fetch_event(event_id).await {
+        if let Ok(ev) = room.load_or_fetch_event(&eid, None).await {
             if let Some(info) = ev.encryption_info() {
                 let session_id = info.session_id.clone().unwrap_or_default();
-                let sender_key = match &info.algorithm_info {
-                    matrix_sdk::ruma::events::room::encryption::AlgorithmInfo::MegolmV1AesSha2 {
-                        curve25519_key, ..
-                    } => curve25519_key.clone(),
-                    _ => String::new(),
-                };
-                let sender_user_id = ev.sender().to_string();
-                if !session_id.is_empty() && !sender_key.is_empty() {
-                    return Ok((
-                        session_id,
-                        sender_key,
-                        "m.megolm.v1.aes-sha2".to_string(),
-                        sender_user_id,
-                    ));
+                if !session_id.is_empty() {
+                    // Ambil sender_key dan sender_user_id dari raw JSON event
+                    let raw_val = ev.raw().json().get();
+                    let val: serde_json::Value =
+                        serde_json::from_str(raw_val).unwrap_or_default();
+                    let content = val
+                        .get("content")
+                        .and_then(|c| c.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    let sender_key = content
+                        .get("sender_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let sender_user_id = val
+                        .get("sender")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !sender_key.is_empty() && !sender_user_id.is_empty() {
+                        return Ok((
+                            session_id,
+                            sender_key,
+                            "m.megolm.v1.aes-sha2".to_string(),
+                            sender_user_id,
+                        ));
+                    }
                 }
             }
         }
@@ -1210,7 +1226,10 @@ fn map_device_trust_state(is_verified: bool, local_trust: LocalTrust) -> DeviceT
 
 /// Ambil raw JSON event dari room (fallback untuk key request).
 async fn ev_raw_json(room: &Room, event_id: &str) -> Result<String, WorkerError> {
-    if let Ok(ev) = room.load_or_fetch_event(event_id).await {
+    let eid = OwnedEventId::parse(event_id).map_err(|_| {
+        validation_err(format!("Format Event ID tidak valid: {event_id}"))
+    })?;
+    if let Ok(ev) = room.load_or_fetch_event(&eid, None).await {
         let raw_val = ev.raw().json().get().to_string();
         return Ok(raw_val);
     }
