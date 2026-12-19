@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Matrix Archive Chat</title>
+    <meta name="description" content="Aplikasi chat self-hosted terenkripsi E2EE berbasis Matrix dengan dukungan arsip riwayat." />
+    
+<script type="module">
+import init, * as bindings from '/frontend-6f65934fe6552deb.js';
+
+const wasm = await init({ module_or_path: '/frontend-481f7ed960315a49_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    <link rel="stylesheet" href="/app-ae7b7f26951cd2f0.css" integrity="sha384-8FIlxBaPsZOyvoj/3iHNh3p8wouEyR1OgFwuGQdHvJnvQpMhqus8xhZHt0J3+LLD"/>
+    
+    
+  <link rel="modulepreload" href="/frontend-6f65934fe6552deb.js" crossorigin="anonymous" integrity="sha384-5x8p5EDXwtpb0GaX+XArYspGCpQfa8sRJDsUfK+GqY6sk3eWhcdaVYoJhJ3rSKVf"><link rel="modulepreload" href="/snippets/frontend-aebe9231459ec4d1/inline0.js" crossorigin="anonymous" integrity="sha384-YzY2oyMf6pUt1OyQ6dZMk+pSRUvDNgPDlMqnhS17XmlSZBEKnoQFtfMMeSm0aVP+"><link rel="preload" href="/frontend-481f7ed960315a49_bg.wasm" crossorigin="anonymous" integrity="sha384-mDY2FONBe6tWIDkgwtH63aBuUQaro/KGibfA0ym5m/A5iqDeq3Xmr9gB813URtxz" as="fetch" type="application/wasm"></head>
+  <body></body>
+</html>
