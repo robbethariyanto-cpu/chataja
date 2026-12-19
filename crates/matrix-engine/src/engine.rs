@@ -600,7 +600,7 @@ async fn summarize_room(room: &Room) -> RoomSummary {
     let trust_badge = compute_room_trust_badge(room)
         .await
         .unwrap_or(if is_encrypted {
-            RoomTrustBadge::HasUnverifiedDevices
+            RoomTrustBadge::DeviceListPending
         } else {
             RoomTrustBadge::Unencrypted
         });

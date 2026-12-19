@@ -291,7 +291,7 @@ pub struct SessionSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum RoomTrustBadge {
     /// Room is not encrypted (m.room.encryption absent).
     Unencrypted,
@@ -301,6 +301,8 @@ pub enum RoomTrustBadge {
     HasUnverifiedDevices,
     /// Room is encrypted, and at least one member device is explicitly blacklisted (red/amber warning).
     HasBlacklistedDevices,
+    /// Room is encrypted, but at least one member's device list has not synced yet (grey pending badge).
+    DeviceListPending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

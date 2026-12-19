@@ -1,0 +1,9 @@
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+
+[[hooks]]
+stage = "post_build"
+command = "bash"
+command_arguments = ["scripts/build-worker.sh"]
