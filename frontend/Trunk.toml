@@ -7,3 +7,8 @@ public_url = "/"
 stage = "post_build"
 command = "bash"
 command_arguments = ["scripts/build-worker.sh"]
+
+[[hooks]]
+stage = "post_build"
+command = "bash"
+command_arguments = ["scripts/build-import-worker.sh"]

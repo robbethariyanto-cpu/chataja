@@ -20,13 +20,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORKSPACE_ROOT="$(cd "${FRONTEND_DIR}/.." && pwd)"
 
-if [[ "${TRUNK_STAGING_DIR:-}" == '\\?\'* ]]; then
-  STAGING_WIN="${TRUNK_STAGING_DIR:4}"
-  STAGING_DIR="$(cygpath -u "${STAGING_WIN}")"
-elif [[ -n "${TRUNK_STAGING_DIR:-}" ]]; then
-  STAGING_DIR="$(cygpath -u "${TRUNK_STAGING_DIR}")"
+RAW_STAGING="${TRUNK_STAGING_DIR:-${FRONTEND_DIR}/dist}"
+# Windows Trunk passes verbatim path prefix `\\?\C:\...`
+RAW_STAGING="${RAW_STAGING#\\\\?\\}"
+if command -v cygpath >/dev/null 2>&1; then
+  STAGING_DIR="$(cygpath -u "${RAW_STAGING}")"
 else
-  STAGING_DIR="${FRONTEND_DIR}/dist"
+  STAGING_DIR="${RAW_STAGING}"
 fi
 
 OUT_DIR="${STAGING_DIR}/workers/matrix_engine"
@@ -65,7 +65,8 @@ wasm-bindgen \
 WASM_OUT="${OUT_DIR}/matrix_engine_bg.wasm"
 if [[ "${PROFILE}" == "release" ]] && command -v wasm-opt >/dev/null 2>&1; then
   echo "[build-worker] Mengoptimalkan worker WASM dengan wasm-opt -Oz..."
-  wasm-opt -Oz "${WASM_OUT}" -o "${WASM_OUT}.opt"
+  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
+  "${WASM_OUT}" -o "${WASM_OUT}.opt"
   mv "${WASM_OUT}.opt" "${WASM_OUT}"
 fi
 

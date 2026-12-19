@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
 use leptos::prelude::*;
-
 use worker_protocol::{
-    MessageContentKind, PresenceState, RoomSummary, SessionSummary, SyncConnectionState,
-    SyncStatusDto, TimelineMessageDto, WorkerError,
+    ImportPhase, ImportSource, MessageContentKind, PresenceState, RoomSummary, SessionSummary,
+    SyncConnectionState, SyncStatusDto, TimelineMessageDto, WorkerError,
 };
 
 use crate::config::AppConfig;
@@ -35,11 +34,22 @@ pub struct PresenceInfo {
     pub status_msg: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImportProgressUi {
+    pub job_id: String,
+    pub room_id: String,
+    pub phase: ImportPhase,
+    pub sent: u32,
+    pub total: u32,
+    pub failed: u32,
+    pub message: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
     pub worker: WorkerClient,
-    pub tab_leader: RwSignal<Option<TabLeaderController>, LocalStorage>,
+    pub tab_leader: RwSignal<Option<TabLeaderController>>,
     pub tab_role: RwSignal<TabRole>,
 
     pub initializing: RwSignal<bool>,
@@ -56,6 +66,10 @@ pub struct AppState {
     pub optimistic_by_room: RwSignal<HashMap<String, Vec<OptimisticMessage>>>,
     pub typing_by_room: RwSignal<HashMap<String, Vec<String>>>,
     pub presence_by_user: RwSignal<HashMap<String, PresenceInfo>>,
+
+    // Phase 1C Archive Importer UI state
+    pub import_modal_open: RwSignal<bool>,
+    pub import_progress: RwSignal<Option<ImportProgressUi>>,
 }
 
 impl AppState {
@@ -63,7 +77,7 @@ impl AppState {
         Self {
             config,
             worker,
-            tab_leader: RwSignal::new_local(None),
+            tab_leader: RwSignal::new(None),
             tab_role: RwSignal::new(TabRole::Checking),
             initializing: RwSignal::new(true),
             session: RwSignal::new(None),
@@ -81,6 +95,8 @@ impl AppState {
             optimistic_by_room: RwSignal::new(HashMap::new()),
             typing_by_room: RwSignal::new(HashMap::new()),
             presence_by_user: RwSignal::new(HashMap::new()),
+            import_modal_open: RwSignal::new(false),
+            import_progress: RwSignal::new(None),
         }
     }
 
@@ -94,6 +110,8 @@ impl AppState {
         self.optimistic_by_room.set(HashMap::new());
         self.typing_by_room.set(HashMap::new());
         self.presence_by_user.set(HashMap::new());
+        self.import_modal_open.set(false);
+        self.import_progress.set(None);
         self.sync_status.set(SyncStatusDto {
             state: SyncConnectionState::Idle,
             retry_in_ms: None,
@@ -107,7 +125,6 @@ impl AppState {
         }
         let own_user = self.session.get_untracked().map(|s| s.user_id);
 
-        // Remove matching optimistic messages once real echoed events arrive
         self.optimistic_by_room.update(|map| {
             if let Some(opt_list) = map.get_mut(room_id) {
                 opt_list.retain(|opt| {
@@ -180,4 +197,22 @@ pub fn format_time_hhmm(timestamp_ms: i64) -> String {
     let hours = date.get_hours();
     let minutes = date.get_minutes();
     format!("{hours:02}:{minutes:02}")
+}
+
+pub fn format_datetime_dmy_hm(timestamp_ms: i64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms as f64));
+    let day = date.get_date();
+    let month = date.get_month() + 1;
+    let year = date.get_full_year();
+    let hours = date.get_hours();
+    let minutes = date.get_minutes();
+    format!("{day:02}/{month:02}/{year} {hours:02}:{minutes:02}")
+}
+
+pub fn import_source_label(source: Option<ImportSource>) -> &'static str {
+    match source {
+        Some(ImportSource::WhatsApp) => "WhatsApp",
+        Some(ImportSource::Telegram) => "Telegram",
+        None => "Arsip",
+    }
 }

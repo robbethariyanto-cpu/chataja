@@ -9,9 +9,7 @@ pub const IMPORT_ARCHIVE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Wire envelope sent from UI main thread to Crypto/Matrix Worker.
 ///
-/// Transported via `postMessage({ json: serde_json::to_string(&req), buffer? }, [buffer])`.
-/// For `ROOM_SEND_MEDIA`, `buffer` carries the plaintext `ArrayBuffer` (zero-copy transfer),
-/// so binary bytes are never base64-encoded into JSON.
+/// Transported via `postMessage({ json: serde_json::to_string(&req), buffers?: ArrayBuffer[] }, transfer)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRequest {
     pub id: String,
@@ -68,9 +66,6 @@ pub enum RequestKind {
         txn_id: String,
     },
     /// Plaintext media bytes arrive alongside this request as a transferred `ArrayBuffer`.
-    /// Worker validates <= CHAT_MEDIA_MAX_BYTES, encrypts with Megolm/EncryptedFile,
-    /// uploads ciphertext to `/_matrix/media/v3/upload`, sends encrypted `m.room.message`,
-    /// and returns `{ event_id }`.
     RoomSendMedia {
         room_id: String,
         file_name: String,
@@ -81,8 +76,6 @@ pub enum RequestKind {
     MediaUploadCancel {
         txn_id: String,
     },
-    /// Worker fetches ciphertext using internal access_token, verifies SHA-256,
-    /// decrypts AES-256-CTR inside Worker, and transfers plaintext `ArrayBuffer` back to UI.
     MediaDecrypt {
         room_id: String,
         event_id: String,
@@ -107,6 +100,68 @@ pub enum RequestKind {
         room_id: String,
         event_id: String,
     },
+
+    // --- Phase 1C: Archive Importer ---
+    ImportCreateRoom {
+        chat_name: String,
+        source: ImportSource,
+        topic: Option<String>,
+    },
+    ImportSendBatch {
+        job_id: String,
+        room_id: String,
+        source: ImportSource,
+        total_events: u32,
+        base_sent: u32,
+        events: Vec<ImportedEventDto>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSource {
+    WhatsApp,
+    Telegram,
+}
+
+impl ImportSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportSource::WhatsApp => "WhatsApp",
+            ImportSource::Telegram => "Telegram",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    Parsing,
+    CreatingRoom,
+    UploadingMedia,
+    SendingEvents,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportedEventDto {
+    pub txn_id: String,
+    pub original_sender: String,
+    pub original_ts_ms: i64,
+    pub kind: ImportedEventKindDto,
+    pub media_buffer_index: Option<usize>,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportedEventKindDto {
+    Text { body: String },
+    Media { caption: String },
+    System { body: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +225,11 @@ pub enum ResponseData {
     },
     UserProfile(UserProfileDto),
     Devices(Vec<DeviceInfoDto>),
+    ImportBatchResult {
+        sent: u32,
+        failed: u32,
+        errors: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,9 +328,109 @@ pub enum PushEventKind {
         trust: DeviceTrustState,
         affected_room_ids: Vec<String>,
     },
+    ImportProgress {
+        job_id: String,
+        room_id: String,
+        phase: ImportPhase,
+        sent: u32,
+        total: u32,
+        failed: u32,
+        message: Option<String>,
+    },
     SessionExpired {
         error: WorkerError,
     },
+}
+
+// --- Separate lightweight protocol for `import-worker` (no matrix-sdk) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportWorkerRequest {
+    pub id: String,
+    #[serde(flatten)]
+    pub kind: ImportWorkerRequestKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ImportWorkerRequestKind {
+    /// Buffers arrive via postMessage transfer:
+    /// chat_buffer (when has_primary_buffer=true) and zip_buffer (when has_zip_buffer=true).
+    BeginParse {
+        job_id: String,
+        source: ImportSource,
+        primary_file_name: Option<String>,
+        has_primary_buffer: bool,
+        has_zip_buffer: bool,
+    },
+    ReadBatch {
+        job_id: String,
+        chat_index: usize,
+        offset: usize,
+        limit: usize,
+    },
+    CloseJob {
+        job_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ImportWorkerResponse {
+    Ok {
+        id: String,
+        ok: bool,
+        data: ImportWorkerData,
+    },
+    Err {
+        id: String,
+        ok: bool,
+        error: WorkerError,
+    },
+}
+
+impl ImportWorkerResponse {
+    pub fn success(id: impl Into<String>, data: ImportWorkerData) -> Self {
+        Self::Ok {
+            id: id.into(),
+            ok: true,
+            data,
+        }
+    }
+
+    pub fn failure(id: impl Into<String>, error: WorkerError) -> Self {
+        Self::Err {
+            id: id.into(),
+            ok: false,
+            error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedChatSummary {
+    pub chat_index: usize,
+    pub title: String,
+    pub total_events: usize,
+    pub media_events: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ImportWorkerData {
+    ArchiveReady {
+        job_id: String,
+        source: ImportSource,
+        chats: Vec<ParsedChatSummary>,
+        warnings: Vec<String>,
+    },
+    Batch {
+        events: Vec<ImportedEventDto>,
+        next_offset: usize,
+        has_more: bool,
+        warnings: Vec<String>,
+    },
+    Ack {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +481,10 @@ pub struct RoomSummary {
     pub is_encrypted: bool,
     pub is_direct: bool,
     pub is_imported: bool,
+    #[serde(default)]
+    pub is_read_only: bool,
+    #[serde(default)]
+    pub import_source: Option<ImportSource>,
     pub trust_badge: RoomTrustBadge,
     pub unread_count: u64,
     pub last_message_preview: Option<String>,
@@ -345,6 +509,8 @@ pub struct TimelineMessageDto {
     pub is_encrypted: bool,
     pub decryption_error: Option<String>,
     pub is_imported: bool,
+    #[serde(default)]
+    pub import_source: Option<ImportSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

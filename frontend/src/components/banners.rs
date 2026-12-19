@@ -8,16 +8,22 @@ use crate::tab_leader::TabRole;
 
 #[component]
 pub fn TopBanners(state: AppState) -> impl IntoView {
+    let tab_role_sig = state.tab_role;
+    let session_sig = state.session;
+    let sync_status_sig = state.sync_status;
+    let global_error_sig = state.global_error;
+    let session_expired_sig = state.session_expired_error;
+
     let on_takeover = {
         let state = state.clone();
         move |_| {
-            if matches!(state.tab_role.get_untracked(), TabRole::TakingOver) {
+            if matches!(tab_role_sig.get_untracked(), TabRole::TakingOver) {
                 return;
             }
             let Some(controller) = state.tab_leader.get_untracked() else {
                 return;
             };
-            state.tab_role.set(TabRole::TakingOver);
+            tab_role_sig.set(TabRole::TakingOver);
 
             let state_acquired = state.clone();
             let on_acquired: Rc<dyn Fn()> = Rc::new(move || {
@@ -53,10 +59,8 @@ pub fn TopBanners(state: AppState) -> impl IntoView {
 
     view! {
         <div class="top-banners">
-            {
-    let state = state.clone();
-    move || {
-                let role = state.tab_role.get();
+            {move || {
+                let role = tab_role_sig.get();
                 match role {
                     TabRole::Follower => view! {
                         <div class="banner banner-warning">
@@ -96,13 +100,11 @@ pub fn TopBanners(state: AppState) -> impl IntoView {
                 }
             }}
 
-            {
-    let state = state.clone();
-    move || {
-                if state.tab_role.get() != TabRole::Leader || state.session.get().is_none() {
+            {move || {
+                if tab_role_sig.get() != TabRole::Leader || session_sig.get().is_none() {
                     return ().into_any();
                 }
-                let sync = state.sync_status.get();
+                let sync = sync_status_sig.get();
                 match sync.state {
                     SyncConnectionState::Reconnecting => {
                         let detail = sync
@@ -132,17 +134,14 @@ pub fn TopBanners(state: AppState) -> impl IntoView {
                 }
             }}
 
-            {
-    let state = state.clone();
-    move || {
-                state.global_error.get().map(|msg| {
-                    let s = state.clone();
+            {move || {
+                global_error_sig.get().map(|msg| {
                     view! {
                         <div class="banner banner-danger">
                             <span>{msg}</span>
                             <button
                                 class="btn-secondary btn-sm"
-                                on:click=move |_| s.global_error.set(None)
+                                on:click=move |_| global_error_sig.set(None)
                             >
                                 "Tutup"
                             </button>
@@ -152,10 +151,9 @@ pub fn TopBanners(state: AppState) -> impl IntoView {
             }}
         </div>
 
-        {
-    let state = state.clone();
-    move || {
-            state.session_expired_error.get().map(|err| {
+        {move || {
+            let state = state.clone();
+            session_expired_sig.get().map(|err| {
                 let s = state.clone();
                 view! {
                     <div class="modal-backdrop">

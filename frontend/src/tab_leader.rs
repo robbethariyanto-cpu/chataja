@@ -1,6 +1,6 @@
-use send_wrapper::SendWrapper;
 use std::rc::Rc;
 
+use send_wrapper::SendWrapper;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wasm_bindgen::closure::Closure;
@@ -142,9 +142,9 @@ impl TabLeaderController {
         unavailable_cb.forget();
 
         Self {
-    tab_id,
-    channel: SendWrapper::new(channel),
-}
+            tab_id,
+            channel: SendWrapper::new(channel),
+        }
     }
 
     pub fn request_takeover(&self, on_acquired: Rc<dyn Fn()>) {

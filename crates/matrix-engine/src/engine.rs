@@ -1,23 +1,33 @@
 use std::cell::{Cell, RefCell};
+use std::io::Cursor;
 use std::rc::Rc;
 
 use gloo_timers::future::TimeoutFuture;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
-use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent};
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoomRequest;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
-use matrix_sdk::ruma::events::{AnySyncEphemeralRoomEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent};
-use matrix_sdk::ruma::{OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::events::room::EncryptedFile;
+use matrix_sdk::ruma::events::{
+    AnySyncEphemeralRoomEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType,
+};
+use matrix_sdk::ruma::{
+    EventEncryptionAlgorithm, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, EncryptionState, Room, SessionMeta, SessionTokens};
+use serde::Deserialize;
 use url::Url;
 use wasm_bindgen_futures::spawn_local;
 use worker_protocol::{
-    ErrorCode, MessageContentKind, PresenceState, PushEventKind, RequestKind, ResponseData,
+    ErrorCode, ImportPhase, ImportSource, ImportedEventDto, ImportedEventKindDto,
+    MessageContentKind, PresenceState, PushEventKind, RequestKind, ResponseData,
     RoomMembershipKind, RoomSummary, RoomTrustBadge, SessionSummary, SyncConnectionState,
     SyncStatusDto, TimelineMessageDto, TimelinePage, UserProfileDto, WorkerError,
+    CHAT_MEDIA_MAX_BYTES,
 };
 
 use crate::error::{map_client_build_error, map_sdk_error, validation_err};
@@ -27,8 +37,24 @@ use crate::session_store::{
 use crate::trust::compute_room_trust_badge;
 
 const INDEXEDDB_SDK_NAME: &str = "matrix_archive_sdk_v1";
+const IMPORTED_STATE_EVENT_TYPE: &str = "com.matrix_archive.imported";
+const IMPORT_META_FIELD: &str = "com.matrix_archive.import_meta";
 
 pub type PushSender = Rc<dyn Fn(PushEventKind)>;
+
+#[derive(Debug, Clone)]
+struct ImportedRoomState {
+    source: Option<ImportSource>,
+    read_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportEventMetaPayload {
+    original_sender: Option<String>,
+    original_ts: Option<i64>,
+    source: Option<ImportSource>,
+    raw_body: Option<String>,
+}
 
 pub struct MatrixEngine {
     client: RefCell<Option<Client>>,
@@ -51,7 +77,11 @@ impl MatrixEngine {
         }
     }
 
-    pub async fn handle_request(&self, kind: RequestKind) -> Result<ResponseData, WorkerError> {
+    pub async fn handle_request(
+        &self,
+        kind: RequestKind,
+        buffers: Vec<Vec<u8>>,
+    ) -> Result<ResponseData, WorkerError> {
         match kind {
             RequestKind::AuthRestoreSession {} => self.auth_restore_session().await,
             RequestKind::AuthLogin {
@@ -101,12 +131,29 @@ impl MatrixEngine {
             }
             RequestKind::UserProfile { user_id } => self.user_profile(&user_id).await,
 
-            // Tahap 4 & Tahap 5 endpoints (explicit structured error until implemented in next stage)
+            RequestKind::ImportCreateRoom {
+                chat_name,
+                source,
+                topic,
+            } => self.import_create_room(chat_name, source, topic).await,
+            RequestKind::ImportSendBatch {
+                job_id,
+                room_id,
+                source,
+                total_events,
+                base_sent,
+                events,
+            } => {
+                self.import_send_batch(job_id, room_id, source, total_events, base_sent, events, buffers)
+                    .await
+            }
+
+            // Tahap 4 & Tahap 5 endpoints (explicit structured error until implemented)
             RequestKind::RoomSendMedia { .. }
             | RequestKind::MediaUploadCancel { .. }
             | RequestKind::MediaDecrypt { .. } => Err(WorkerError::new(
                 ErrorCode::NotImplemented,
-                "Modul media E2EE akan diaktifkan pada Tahap 4.",
+                "Modul media E2EE interaktif akan diaktifkan pada Tahap 4.",
                 false,
                 None,
             )),
@@ -132,8 +179,6 @@ impl MatrixEngine {
             ));
         }
 
-        // matrix-sdk 0.11 defaults to sharing Megolm keys with all non-blacklisted devices
-        // while automatically excluding LocalTrust::BlackListed devices.
         let client = Client::builder()
             .homeserver_url(parsed)
             .indexeddb_store(INDEXEDDB_SDK_NAME, None)
@@ -228,7 +273,6 @@ impl MatrixEngine {
     async fn auth_logout(&self) -> Result<ResponseData, WorkerError> {
         self.stop_sync_loop();
         if let Some(client) = self.client.borrow().clone() {
-            // Best effort server logout; always clear local session afterwards.
             let _ = client.matrix_auth().logout().await;
         }
         *self.client.borrow_mut() = None;
@@ -347,7 +391,6 @@ impl MatrixEngine {
                             message: None,
                         }));
 
-                        // Emit timeline deltas, typing notices, presence updates, and room list refresh
                         emit_sync_updates(&client, &response, &push).await;
                     }
                     Err(err) => {
@@ -420,7 +463,6 @@ impl MatrixEngine {
         }
         req.invite = invite;
         req.is_direct = is_direct;
-        // Private preset triggers Synapse encryption_enabled_by_default_for_room_type: invite
         req.preset = Some(
             matrix_sdk::ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat,
         );
@@ -432,6 +474,211 @@ impl MatrixEngine {
 
         let summary = summarize_room(&room).await;
         Ok(ResponseData::RoomCreated(summary))
+    }
+
+    async fn import_create_room(
+        &self,
+        chat_name: String,
+        source: ImportSource,
+        topic: Option<String>,
+    ) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client()?;
+        let clean_name = chat_name.trim();
+        let display_name = if clean_name.is_empty() {
+            format!("[{}] Arsip", source.label())
+        } else {
+            format!("[{}] {}", source.label(), clean_name)
+        };
+
+        let mut req = CreateRoomRequest::new();
+        req.name = Some(display_name);
+        req.topic = Some(
+            topic
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| {
+                    format!("Arsip riwayat impor {} (Read-Only)", source.label())
+                }),
+        );
+        req.is_direct = false;
+        req.preset = Some(
+            matrix_sdk::ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat,
+        );
+
+        let room = client
+            .create_room(req)
+            .await
+            .map_err(|e| map_sdk_error(&e))?;
+
+        // Guarantee room is E2EE before any imported state/message events are written
+        ensure_room_encrypted(&room).await?;
+
+        let state_payload = serde_json::json!({
+            "imported": true,
+            "source": source,
+            "read_only": true,
+            "original_chat_name": clean_name,
+        });
+        send_raw_state_json(&room, IMPORTED_STATE_EVENT_TYPE, "", state_payload).await?;
+
+        let summary = summarize_room(&room).await;
+        Ok(ResponseData::RoomCreated(summary))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn import_send_batch(
+        &self,
+        job_id: String,
+        room_id: String,
+        source: ImportSource,
+        total_events: u32,
+        base_sent: u32,
+        events: Vec<ImportedEventDto>,
+        mut buffers: Vec<Vec<u8>>,
+    ) -> Result<ResponseData, WorkerError> {
+        let client = self.require_client()?;
+        let room = get_joined_or_known_room(&client, &room_id)?;
+        ensure_room_encrypted(&room).await?;
+
+        let mut sent: u32 = 0;
+        let mut failed: u32 = 0;
+        let mut errors: Vec<String> = Vec::new();
+
+        for ev in events {
+            let result = self
+                .send_single_imported_event(&client, &room, source, &ev, &mut buffers)
+                .await;
+            match result {
+                Ok(()) => {
+                    sent += 1;
+                }
+                Err(err) => {
+                    failed += 1;
+                    if errors.len() < 10 {
+                        errors.push(format!("{}: {}", ev.original_sender, err.message));
+                    }
+                }
+            }
+
+            (self.push)(PushEventKind::ImportProgress {
+                job_id: job_id.clone(),
+                room_id: room_id.clone(),
+                phase: ImportPhase::SendingEvents,
+                sent: base_sent + sent,
+                total: total_events,
+                failed,
+                message: None,
+            });
+        }
+
+        // Explicitly drop any remaining buffers immediately
+        buffers.clear();
+
+        Ok(ResponseData::ImportBatchResult {
+            sent,
+            failed,
+            errors,
+        })
+    }
+
+    async fn send_single_imported_event(
+        &self,
+        client: &Client,
+        room: &Room,
+        source: ImportSource,
+        ev: &ImportedEventDto,
+        buffers: &mut [Vec<u8>],
+    ) -> Result<(), WorkerError> {
+        let meta_json = |raw_body: &str| {
+            serde_json::json!({
+                "original_sender": ev.original_sender,
+                "original_ts": ev.original_ts_ms,
+                "source": source,
+                "read_only": true,
+                "raw_body": raw_body,
+            })
+        };
+
+        let payload = match &ev.kind {
+            ImportedEventKindDto::Text { body } => {
+                let compat_body = format!("[{}] {}: {}", source.label(), ev.original_sender, body);
+                serde_json::json!({
+                    "msgtype": "m.text",
+                    "body": compat_body,
+                    IMPORT_META_FIELD: meta_json(body),
+                })
+            }
+            ImportedEventKindDto::System { body } => {
+                let compat_body = format!("[{} · Sistem] {}", source.label(), body);
+                serde_json::json!({
+                    "msgtype": "m.notice",
+                    "body": compat_body,
+                    IMPORT_META_FIELD: meta_json(body),
+                })
+            }
+            ImportedEventKindDto::Media { caption } => {
+                let Some(buf_idx) = ev.media_buffer_index else {
+                    return Err(validation_err("Indeks buffer media impor kosong."));
+                };
+                let slot = buffers.get_mut(buf_idx).ok_or_else(|| {
+                    validation_err("Buffer media tidak ditemukan dalam payload batch.")
+                })?;
+                let bytes = std::mem::take(slot);
+                if bytes.len() as u64 > CHAT_MEDIA_MAX_BYTES {
+                    return Err(WorkerError::new(
+                        ErrorCode::MediaTooLarge,
+                        "Ukuran media melebihi batas 10 MB.",
+                        false,
+                        None,
+                    ));
+                }
+
+                let encrypted_file = upload_encrypted_attachment(client, bytes).await?;
+                let file_val = serde_json::to_value(encrypted_file).map_err(|e| {
+                    WorkerError::new(
+                        ErrorCode::InternalError,
+                        format!("Gagal serialize EncryptedFile: {e}"),
+                        false,
+                        None,
+                    )
+                })?;
+
+                let file_name = ev
+                    .file_name
+                    .clone()
+                    .unwrap_or_else(|| "lampiran".to_string());
+                let mime_type = ev
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let msgtype = if mime_type.starts_with("image/") {
+                    "m.image"
+                } else {
+                    "m.file"
+                };
+
+                let compat_body = if caption.trim().is_empty() {
+                    file_name.clone()
+                } else {
+                    format!("{caption} ({file_name})")
+                };
+
+                serde_json::json!({
+                    "msgtype": msgtype,
+                    "body": compat_body,
+                    "filename": file_name,
+                    "file": file_val,
+                    "info": {
+                        "mimetype": mime_type,
+                        "size": ev.size_bytes.unwrap_or(0),
+                    },
+                    IMPORT_META_FIELD: meta_json(caption),
+                })
+            }
+        };
+
+        send_raw_message_json(room, "m.room.message", payload, &ev.txn_id).await?;
+        Ok(())
     }
 
     async fn room_join(&self, room_id: &str) -> Result<ResponseData, WorkerError> {
@@ -456,6 +703,13 @@ impl MatrixEngine {
     async fn room_invite(&self, room_id: &str, user_id: &str) -> Result<ResponseData, WorkerError> {
         let client = self.require_client()?;
         let room = get_joined_or_known_room(&client, room_id)?;
+        if let Some(imp) = read_imported_room_state(&room).await {
+            if imp.read_only {
+                return Err(validation_err(
+                    "Room arsip impor bersifat hanya-baca (read-only).",
+                ));
+            }
+        }
         let uid = UserId::parse(user_id.trim())
             .map_err(|_| validation_err(format!("Format User ID tidak valid: {user_id}")))?;
         room.invite_user_by_id(&uid)
@@ -490,8 +744,7 @@ impl MatrixEngine {
             .filter_map(map_timeline_event)
             .collect();
 
-        // Backward pagination returns newest-first; reverse so timeline renders oldest->newest.
-        messages.reverse();
+        messages.sort_by_key(|m| m.timestamp_ms);
 
         Ok(ResponseData::RoomTimeline(TimelinePage {
             room_id: room.room_id().to_string(),
@@ -508,6 +761,13 @@ impl MatrixEngine {
     ) -> Result<ResponseData, WorkerError> {
         let client = self.require_client()?;
         let room = get_joined_or_known_room(&client, room_id)?;
+        if let Some(imp) = read_imported_room_state(&room).await {
+            if imp.read_only {
+                return Err(validation_err(
+                    "Room arsip impor bersifat hanya-baca (read-only); tidak dapat mengirim pesan baru.",
+                ));
+            }
+        }
         if body.trim().is_empty() {
             return Err(validation_err("Pesan tidak boleh kosong."));
         }
@@ -550,6 +810,82 @@ impl MatrixEngine {
             avatar_mxc: profile.avatar_url.map(|u| u.to_string()),
         }))
     }
+}
+
+async fn ensure_room_encrypted(room: &Room) -> Result<(), WorkerError> {
+    if matches!(room.encryption_state(), EncryptionState::Encrypted) {
+        return Ok(());
+    }
+    let enc_content = RoomEncryptionEventContent::new(EventEncryptionAlgorithm::MegolmV1AesSha2);
+    room.send_state_event(enc_content)
+        .await
+        .map_err(|e| map_sdk_error(&e))?;
+    Ok(())
+}
+
+async fn send_raw_state_json(
+    room: &Room,
+    event_type: &str,
+    state_key: &str,
+    content: serde_json::Value,
+) -> Result<(), WorkerError> {
+    room.send_state_event_raw(event_type, state_key, content)
+        .await
+        .map_err(|e| map_sdk_error(&e))?;
+    Ok(())
+}
+
+async fn send_raw_message_json(
+    room: &Room,
+    event_type: &str,
+    content: serde_json::Value,
+    txn_id: &str,
+) -> Result<String, WorkerError> {
+    let res = room
+        .send_raw(event_type, content)
+        .with_transaction_id(&OwnedTransactionId::from(txn_id.to_string()))
+        .await
+        .map_err(|e| map_sdk_error(&e))?;
+    Ok(res.event_id.to_string())
+}
+
+async fn upload_encrypted_attachment(
+    client: &Client,
+    bytes: Vec<u8>,
+) -> Result<EncryptedFile, WorkerError> {
+    let mut reader: &[u8] = &bytes;
+    client
+        .upload_encrypted_file(&mime::APPLICATION_OCTET_STREAM, &mut reader)
+        .await
+        .map_err(|e| map_sdk_error(&e))
+}
+
+async fn read_imported_room_state(room: &Room) -> Option<ImportedRoomState> {
+    let raw_state = room
+        .get_state_event(StateEventType::from(IMPORTED_STATE_EVENT_TYPE), "")
+        .await
+        .ok()
+        .flatten()?;
+
+    let raw_json_str = match &raw_state {
+        RawAnySyncOrStrippedState::Sync(r) => r.json().get(),
+        RawAnySyncOrStrippedState::Stripped(r) => r.json().get(),
+    };
+
+    let val: serde_json::Value = serde_json::from_str(raw_json_str).ok()?;
+    let content = val.get("content")?;
+    if content.get("imported").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let source = content
+        .get("source")
+        .and_then(|v| serde_json::from_value::<ImportSource>(v.clone()).ok());
+    let read_only = content
+        .get("read_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    Some(ImportedRoomState { source, read_only })
 }
 
 fn parse_room_id(room_id: &str) -> Result<OwnedRoomId, WorkerError> {
@@ -605,6 +941,11 @@ async fn summarize_room(room: &Room) -> RoomSummary {
             RoomTrustBadge::Unencrypted
         });
 
+    let imported_state = read_imported_room_state(room).await;
+    let is_imported = imported_state.is_some();
+    let is_read_only = imported_state.as_ref().map_or(false, |s| s.read_only);
+    let import_source = imported_state.and_then(|s| s.source);
+
     let unread_count = room.unread_notification_counts().notification_count;
     let (last_message_preview, last_message_ts) = room
         .latest_event()
@@ -629,7 +970,9 @@ async fn summarize_room(room: &Room) -> RoomSummary {
         membership,
         is_encrypted,
         is_direct: room.is_direct().await.unwrap_or(false),
-        is_imported: false, // Phase 1C archive room state marker checked here
+        is_imported,
+        is_read_only,
+        import_source,
         trust_badge,
         unread_count,
         last_message_preview,
@@ -647,13 +990,14 @@ async fn emit_sync_updates(
     }
 
     for (room_id, joined_room) in &response.rooms.join {
-        let messages: Vec<TimelineMessageDto> = joined_room
+        let mut messages: Vec<TimelineMessageDto> = joined_room
             .timeline
             .events
             .iter()
             .filter_map(map_timeline_event)
             .collect();
         if !messages.is_empty() {
+            messages.sort_by_key(|m| m.timestamp_ms);
             push(PushEventKind::TimelineAppend {
                 room_id: room_id.to_string(),
                 messages,
@@ -697,17 +1041,27 @@ async fn emit_sync_updates(
 }
 
 fn map_timeline_event(ev: &TimelineEvent) -> Option<TimelineMessageDto> {
+    // 1. Always inspect raw JSON first so custom `com.matrix_archive.import_meta`
+    // is never stripped by typed Ruma deserialization.
+    let raw_val: Option<serde_json::Value> = serde_json::from_str(ev.raw().json().get()).ok();
+    let import_meta: Option<ImportEventMetaPayload> = raw_val
+        .as_ref()
+        .and_then(|v| v.get("content"))
+        .and_then(|c| c.get(IMPORT_META_FIELD))
+        .and_then(|m| serde_json::from_value(m.clone()).ok());
+
+    // 2. Parse standard Matrix event structure for msgtype / encryption state.
     let parsed = ev.raw().deserialize().ok()?;
     let event_id = parsed.event_id().to_string();
     let sender = parsed.sender().to_string();
-    let timestamp_ms: i64 = parsed.origin_server_ts().0.into();
+    let server_ts_ms: i64 = parsed.origin_server_ts().0.into();
     let is_encrypted = ev.encryption_info().is_some();
 
-    let (kind, decryption_error) = match parsed {
+    let (mut kind, decryption_error) = match parsed {
         AnySyncTimelineEvent::MessageLike(msg_ev) => match msg_ev {
             AnySyncMessageLikeEvent::RoomMessage(room_msg) => {
                 if let Some(orig) = room_msg.as_original() {
-                    let kind = match &orig.content.msgtype {
+                    let k = match &orig.content.msgtype {
                         MessageType::Text(t) => MessageContentKind::Text {
                             body: t.body.clone(),
                         },
@@ -751,7 +1105,7 @@ fn map_timeline_event(ev: &TimelineEvent) -> Option<TimelineMessageDto> {
                             body: other.body().to_string(),
                         },
                     };
-                    (kind, None)
+                    (k, None)
                 } else {
                     (
                         MessageContentKind::System {
@@ -776,15 +1130,36 @@ fn map_timeline_event(ev: &TimelineEvent) -> Option<TimelineMessageDto> {
         AnySyncTimelineEvent::State(_) => return None,
     };
 
+    let (sender_display_name, timestamp_ms, is_imported, import_source) = match import_meta {
+        Some(meta) => {
+            if let Some(raw_body) = meta.raw_body {
+                match &mut kind {
+                    MessageContentKind::Text { body } => *body = raw_body,
+                    MessageContentKind::System { body } => *body = raw_body,
+                    MessageContentKind::Media { body, .. } => *body = raw_body,
+                    MessageContentKind::UnableToDecrypt { .. } => {}
+                }
+            }
+            (
+                meta.original_sender,
+                meta.original_ts.unwrap_or(server_ts_ms),
+                true,
+                meta.source,
+            )
+        }
+        None => (None, server_ts_ms, false, None),
+    };
+
     Some(TimelineMessageDto {
         event_id,
         sender,
-        sender_display_name: None,
+        sender_display_name,
         timestamp_ms,
         kind,
         is_encrypted,
         decryption_error,
-        is_imported: false,
+        is_imported,
+        import_source,
     })
 }
 

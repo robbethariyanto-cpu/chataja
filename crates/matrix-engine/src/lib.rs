@@ -5,7 +5,7 @@ pub mod trust;
 
 use std::rc::Rc;
 
-use js_sys::{Object, Reflect};
+use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -36,6 +36,31 @@ fn send_response(resp: &WorkerResponse) {
     if let Ok(json) = serde_json::to_string(resp) {
         post_json_message(&json);
     }
+}
+
+fn extract_attached_buffers(data: &JsValue) -> Vec<Vec<u8>> {
+    let Ok(raw_bufs) = Reflect::get(data, &JsValue::from_str("buffers")) else {
+        return Vec::new();
+    };
+    if raw_bufs.is_undefined() || raw_bufs.is_null() {
+        return Vec::new();
+    }
+    let Ok(arr) = raw_bufs.dyn_into::<Array>() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for item in arr.iter() {
+        if let Ok(ab) = item.dyn_into::<ArrayBuffer>() {
+            let view = Uint8Array::new(&ab);
+            let mut bytes = vec![0u8; view.length() as usize];
+            view.copy_to(&mut bytes);
+            out.push(bytes);
+        } else {
+            out.push(Vec::new());
+        }
+    }
+    out
 }
 
 #[wasm_bindgen(start)]
@@ -86,9 +111,10 @@ pub fn start_worker() {
             }
         };
 
+        let buffers = extract_attached_buffers(&data);
         let engine_ref = engine.clone();
         spawn_local(async move {
-            let resp = match engine_ref.handle_request(req.kind).await {
+            let resp = match engine_ref.handle_request(req.kind, buffers).await {
                 Ok(data) => WorkerResponse::success(req.id, data),
                 Err(err) => WorkerResponse::failure(req.id, err),
             };

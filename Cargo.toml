@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/worker-protocol",
+    "crates/archive-parser",
     "crates/matrix-engine",
+    "crates/import-worker",
     "frontend",
 ]
 
@@ -12,9 +14,10 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-send_wrapper = "0.6"
 worker-protocol = { path = "crates/worker-protocol" }
+archive-parser = { path = "crates/archive-parser" }
 leptos = { version = "0.7", features = ["csr"] }
+send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "wasmbind"] }
@@ -24,6 +27,8 @@ regex = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde", "js"] }
 url = "2.5"
+mime = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
 futures-util = { version = "0.3", features = ["std"] }
 futures-channel = "0.3"

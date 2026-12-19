@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-send_wrapper.workspace = true
 leptos.workspace = true
 worker-protocol.workspace = true
+send_wrapper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
@@ -20,14 +20,25 @@ js-sys.workspace = true
 console_error_panic_hook.workspace = true
 web-sys = { workspace = true, features = [
     "console",
+    "Blob",
     "BroadcastChannel",
     "Document",
+    "DomException",
     "Element",
     "Event",
     "EventTarget",
+    "File",
+    "FileList",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlTextAreaElement",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
     "KeyboardEvent",
     "Location",
     "MessageEvent",

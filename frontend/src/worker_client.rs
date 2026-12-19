@@ -1,10 +1,10 @@
-use send_wrapper::SendWrapper;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_channel::oneshot;
-use js_sys::{Object, Reflect};
+use js_sys::{Array, ArrayBuffer, Object, Reflect};
+use send_wrapper::SendWrapper;
 use uuid::Uuid;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
@@ -88,12 +88,21 @@ impl WorkerClient {
         on_error.forget();
 
         Ok(Self {
-    worker: SendWrapper::new(worker),
-    pending: SendWrapper::new(pending),
-})
+            worker: SendWrapper::new(worker),
+            pending: SendWrapper::new(pending),
+        })
     }
 
     pub async fn request(&self, kind: RequestKind) -> Result<ResponseData, WorkerError> {
+        self.request_with_buffers(kind, Vec::new()).await
+    }
+
+    /// Sends a request with zero-copy transferable `ArrayBuffer` payloads (used for `ImportSendBatch` media).
+    pub async fn request_with_buffers(
+        &self,
+        kind: RequestKind,
+        buffers: Vec<ArrayBuffer>,
+    ) -> Result<ResponseData, WorkerError> {
         let id = Uuid::new_v4().to_string();
         let envelope = WorkerRequest {
             id: id.clone(),
@@ -112,9 +121,30 @@ impl WorkerClient {
         self.pending.borrow_mut().insert(id.clone(), tx);
 
         let obj = Object::new();
-        if Reflect::set(&obj, &JsValue::from_str("json"), &JsValue::from_str(&json)).is_err()
-            || self.worker.post_message(&obj).is_err()
-        {
+        if Reflect::set(&obj, &JsValue::from_str("json"), &JsValue::from_str(&json)).is_err() {
+            self.pending.borrow_mut().remove(&id);
+            return Err(WorkerError::new(
+                ErrorCode::InternalError,
+                "Gagal menyusun payload pesan ke Web Worker.",
+                true,
+                None,
+            ));
+        }
+
+        let post_result = if buffers.is_empty() {
+            self.worker.post_message(&obj)
+        } else {
+            let js_buffers = Array::new();
+            let transfer_list = Array::new();
+            for buf in buffers {
+                js_buffers.push(&buf);
+                transfer_list.push(&buf);
+            }
+            let _ = Reflect::set(&obj, &JsValue::from_str("buffers"), &js_buffers);
+            self.worker.post_message_with_transfer(&obj, &transfer_list)
+        };
+
+        if post_result.is_err() {
             self.pending.borrow_mut().remove(&id);
             return Err(WorkerError::new(
                 ErrorCode::InternalError,

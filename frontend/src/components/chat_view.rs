@@ -4,7 +4,10 @@ use uuid::Uuid;
 use worker_protocol::{MessageContentKind, RequestKind, ResponseData};
 
 use crate::components::trust_badge_info;
-use crate::state::{format_time_hhmm, AppState, OptimisticMessage, OptimisticStatus};
+use crate::state::{
+    format_datetime_dmy_hm, format_time_hhmm, import_source_label, AppState, OptimisticMessage,
+    OptimisticStatus,
+};
 use crate::tab_leader::TabRole;
 
 #[component]
@@ -27,7 +30,6 @@ pub fn ChatView(state: AppState) -> impl IntoView {
     let typing_active = RwSignal::new(false);
     let typing_gen = RwSignal::new(0u64);
 
-    // Clear transient per-room UI state when switching rooms
     Effect::new(move |_| {
         let _ = selected_room_sig.get();
         confirm_leave.set(false);
@@ -49,7 +51,6 @@ pub fn ChatView(state: AppState) -> impl IntoView {
             }
             draft.set(String::new());
 
-            // Stop typing notice immediately upon sending
             if typing_active.get_untracked() {
                 typing_active.set(false);
                 let s_t = state.clone();
@@ -199,7 +200,7 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                         <div class="chat-empty">
                             <h2 style="margin: 0 0 6px 0; color: var(--text-primary);">"Pilih Percakapan"</h2>
                             <p style="margin: 0; max-width: 380px;">
-                                "Pilih room di sebelah kiri atau buat room privat baru untuk mulai mengirim pesan terenkripsi."
+                                "Pilih room di sebelah kiri, buat room privat baru, atau impor arsip WhatsApp/Telegram."
                             </p>
                         </div>
                     }.into_any();
@@ -217,6 +218,8 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                 };
 
                 let (dot_cls, tag_cls, badge_label) = trust_badge_info(room.trust_badge);
+                let is_read_only = room.is_imported || room.is_read_only;
+                let source_label = import_source_label(room.import_source);
                 let rid_backfill = room.room_id.clone();
                 let rid_leave = room.room_id.clone();
                 let rid_timeline = room.room_id.clone();
@@ -241,6 +244,11 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                         <span class=format!("trust-dot {dot_cls}")></span>
                                         {badge_label}
                                     </span>
+                                    {is_read_only.then(|| view! {
+                                        <span class="archive-badge-header">
+                                            {format!("Arsip Impor (Read-Only · {source_label})")}
+                                        </span>
+                                    })}
                                 </h2>
                                 {room.topic.map(|t| view! {
                                     <div class="chat-room-topic">{t}</div>
@@ -248,24 +256,26 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                             </div>
 
                             <div class="chat-header-controls">
-                                <form class="invite-inline" on:submit=invite_submit>
-                                    <input
-                                        type="text"
-                                        placeholder="Undang @user:domain"
-                                        prop:value=move || invite_user_id.get()
-                                        disabled=move || tab_role_sig.get() != TabRole::Leader
-                                        on:input=move |ev| invite_user_id.set(event_target_value(&ev))
-                                    />
-                                    <button
-                                        type="submit"
-                                        class="btn-secondary btn-sm"
-                                        disabled=move || {
-                                            invite_busy.get() || tab_role_sig.get() != TabRole::Leader
-                                        }
-                                    >
-                                        "Undang"
-                                    </button>
-                                </form>
+                                {(!is_read_only).then(|| view! {
+                                    <form class="invite-inline" on:submit=invite_submit>
+                                        <input
+                                            type="text"
+                                            placeholder="Undang @user:domain"
+                                            prop:value=move || invite_user_id.get()
+                                            disabled=move || tab_role_sig.get() != TabRole::Leader
+                                            on:input=move |ev| invite_user_id.set(event_target_value(&ev))
+                                        />
+                                        <button
+                                            type="submit"
+                                            class="btn-secondary btn-sm"
+                                            disabled=move || {
+                                                invite_busy.get() || tab_role_sig.get() != TabRole::Leader
+                                            }
+                                        >
+                                            "Undang"
+                                        </button>
+                                    </form>
+                                })}
 
                                 {move || {
                                     let rid_l = rid_leave.clone();
@@ -393,7 +403,7 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                         .get_untracked()
                                         .map(|s| s.user_id)
                                         .unwrap_or_default();
-                                    let is_own = msg.sender == own_uid;
+                                    let is_own = !msg.is_imported && msg.sender == own_uid;
                                     let is_system = matches!(msg.kind, MessageContentKind::System { .. });
                                     let row_class = if is_system {
                                         "msg-row system"
@@ -405,13 +415,27 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                     let sender_label = msg
                                         .sender_display_name
                                         .unwrap_or_else(|| msg.sender.clone());
-                                    let time_label = format_time_hhmm(msg.timestamp_ms);
+                                    let time_label = if msg.is_imported {
+                                        format_datetime_dmy_hm(msg.timestamp_ms)
+                                    } else {
+                                        format_time_hhmm(msg.timestamp_ms)
+                                    };
                                     let enc_label = if msg.is_encrypted { "E2EE" } else { "Polos" };
+                                    let source_badge = if msg.is_imported {
+                                        Some(import_source_label(msg.import_source))
+                                    } else {
+                                        None
+                                    };
 
                                     view! {
                                         <div class=row_class>
                                             {(!is_own && !is_system).then(|| view! {
-                                                <div class="msg-sender">{sender_label}</div>
+                                                <div class="msg-sender">
+                                                    <span>{sender_label}</span>
+                                                    {source_badge.map(|src| view! {
+                                                        <span class="msg-source-tag">{src}</span>
+                                                    })}
+                                                </div>
                                             })}
 
                                             {match msg.kind {
@@ -424,10 +448,13 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                                                 MessageContentKind::UnableToDecrypt { reason } => view! {
                                                     <div class="msg-bubble msg-decrypt-warn">{reason}</div>
                                                 }.into_any(),
-                                                MessageContentKind::Media { file_name, mime_type, .. } => view! {
+                                                MessageContentKind::Media { body, file_name, mime_type, .. } => view! {
                                                     <div class="msg-bubble">
+                                                        {(!body.trim().is_empty()).then(|| view! {
+                                                            <div style="margin-bottom: 6px;">{body}</div>
+                                                        })}
                                                         <div class="msg-media-stub">
-                                                            {format!("[Media: {file_name} ({mime_type})] — Pratinjau & dekripsi media aktif di Tahap 4.")}
+                                                            {format!("[Media Terenkripsi: {file_name} ({mime_type})] — Pratinjau media aktif di Tahap 4.")}
                                                         </div>
                                                     </div>
                                                 }.into_any(),
@@ -498,59 +525,73 @@ pub fn ChatView(state: AppState) -> impl IntoView {
                             />
                         </div>
 
-                        <div class="typing-bar">
-                            {move || {
-                                let own_uid = session_sig
-                                    .get()
-                                    .map(|s| s.user_id)
-                                    .unwrap_or_default();
-                                let typers: Vec<String> = typing_sig
-                                    .get()
-                                    .get(&rid_typing)
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter(|u| u != &own_uid)
-                                    .collect();
-                                match typers.len() {
-                                    0 => String::new(),
-                                    1 => format!("{} sedang mengetik...", typers[0]),
-                                    n => format!("{n} orang sedang mengetik..."),
-                                }
-                            }}
-                        </div>
+                        {if is_read_only {
+                            view! {
+                                <div class="readonly-composer-banner">
+                                    {format!(
+                                        "Room Arsip Impor ({source_label}) bersifat hanya-baca (Read-Only). Pesan diurutkan berdasarkan waktu asli percakapan."
+                                    )}
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <>
+                                    <div class="typing-bar">
+                                        {move || {
+                                            let own_uid = session_sig
+                                                .get()
+                                                .map(|s| s.user_id)
+                                                .unwrap_or_default();
+                                            let typers: Vec<String> = typing_sig
+                                                .get()
+                                                .get(&rid_typing)
+                                                .cloned()
+                                                .unwrap_or_default()
+                                                .into_iter()
+                                                .filter(|u| u != &own_uid)
+                                                .collect();
+                                            match typers.len() {
+                                                0 => String::new(),
+                                                1 => format!("{} sedang mengetik...", typers[0]),
+                                                n => format!("{n} orang sedang mengetik..."),
+                                            }
+                                        }}
+                                    </div>
 
-                        <div class="composer-wrap">
-                            <textarea
-                                class="composer-input"
-                                rows="1"
-                                placeholder=move || {
-                                    if tab_role_sig.get() == TabRole::Leader {
-                                        "Ketik pesan terenkripsi... (Enter untuk kirim, Shift+Enter baris baru)"
-                                    } else {
-                                        "Tab berstatus follower — klik 'Gunakan Tab Ini' untuk mengirim pesan."
-                                    }
-                                }
-                                prop:value=move || draft.get()
-                                disabled=move || tab_role_sig.get() != TabRole::Leader
-                                on:input=draft_input
-                                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                    if ev.key() == "Enter" && !ev.shift_key() {
-                                        ev.prevent_default();
-                                        send_key();
-                                    }
-                                }
-                            ></textarea>
-                            <button
-                                class="btn-primary"
-                                disabled=move || {
-                                    tab_role_sig.get() != TabRole::Leader || draft.get().trim().is_empty()
-                                }
-                                on:click=move |_| send_btn()
-                            >
-                                "Kirim"
-                            </button>
-                        </div>
+                                    <div class="composer-wrap">
+                                        <textarea
+                                            class="composer-input"
+                                            rows="1"
+                                            placeholder=move || {
+                                                if tab_role_sig.get() == TabRole::Leader {
+                                                    "Ketik pesan terenkripsi... (Enter untuk kirim, Shift+Enter baris baru)"
+                                                } else {
+                                                    "Tab berstatus follower — klik 'Gunakan Tab Ini' untuk mengirim pesan."
+                                                }
+                                            }
+                                            prop:value=move || draft.get()
+                                            disabled=move || tab_role_sig.get() != TabRole::Leader
+                                            on:input=draft_input
+                                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                if ev.key() == "Enter" && !ev.shift_key() {
+                                                    ev.prevent_default();
+                                                    send_key();
+                                                }
+                                            }
+                                        ></textarea>
+                                        <button
+                                            class="btn-primary"
+                                            disabled=move || {
+                                                tab_role_sig.get() != TabRole::Leader || draft.get().trim().is_empty()
+                                            }
+                                            on:click=move |_| send_btn()
+                                        >
+                                            "Kirim"
+                                        </button>
+                                    </div>
+                                </>
+                            }.into_any()
+                        }}
                     </>
                 }.into_any()
             }}
@@ -569,9 +610,7 @@ fn dispatch_send_text(state: AppState, room_id: String, body: String, txn_id: St
             })
             .await
         {
-            Ok(ResponseData::MessageSent { .. }) => {
-                // Keep optimistic row until /sync TimelineAppend echoes it
-            }
+            Ok(ResponseData::MessageSent { .. }) => {}
             Ok(_) => {}
             Err(err) => {
                 state.optimistic_by_room.update(|map| {

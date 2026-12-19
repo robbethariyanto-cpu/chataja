@@ -95,6 +95,7 @@ button:disabled {
 input[type="text"],
 input[type="password"],
 input[type="url"],
+input[type="file"],
 textarea {
   width: 100%;
   background: var(--bg-app);
@@ -387,6 +388,29 @@ input[readonly] {
   flex-shrink: 0;
 }
 
+.archive-tag {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.archive-badge-header {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+}
+
 .room-preview {
   font-size: 12px;
   color: var(--text-secondary);
@@ -512,6 +536,7 @@ input[readonly] {
   font-size: 16px;
   font-weight: 700;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -602,10 +627,22 @@ input[readonly] {
 }
 
 .msg-sender {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11.5px;
   font-weight: 600;
   color: #93c5fd;
   margin-bottom: 3px;
+}
+
+.msg-source-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
 }
 
 .msg-meta {
@@ -662,7 +699,16 @@ input[readonly] {
   max-height: 140px;
 }
 
-/* Modal */
+.readonly-composer-banner {
+  padding: 12px 18px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* Modal & Importer */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -677,10 +723,23 @@ input[readonly] {
 .modal-card {
   width: 100%;
   max-width: 440px;
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 22px;
+}
+
+.modal-card-wide {
+  max-width: 620px;
+}
+
+.modal-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
 }
 
 .modal-title {
@@ -694,6 +753,75 @@ input[readonly] {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+}
+
+.import-warning-box {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  margin-bottom: 16px;
+}
+
+.source-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.resume-section {
+  margin-bottom: 16px;
+}
+
+.resume-card {
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.import-progress-box {
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  margin-bottom: 14px;
+}
+
+.progress-track {
+  width: 100%;
+  height: 8px;
+  background: var(--bg-app);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.import-warnings {
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+
+.import-warnings ul {
+  margin: 6px 0 0 18px;
+  padding: 0;
 }
 
 @media (max-width: 768px) {

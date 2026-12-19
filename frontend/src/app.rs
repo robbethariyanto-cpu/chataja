@@ -1,15 +1,15 @@
 use std::rc::Rc;
 
 use leptos::prelude::*;
-
 use worker_protocol::{PushEventKind, RequestKind, ResponseData};
 
 use crate::components::banners::TopBanners;
 use crate::components::chat_view::ChatView;
+use crate::components::import_modal::ImportModal;
 use crate::components::login::LoginPage;
 use crate::components::sidebar::Sidebar;
 use crate::config::AppConfig;
-use crate::state::{AppState, PresenceInfo};
+use crate::state::{AppState, ImportProgressUi, PresenceInfo};
 use crate::tab_leader::{TabLeaderController, TabRole};
 use crate::worker_client::WorkerClient;
 
@@ -18,7 +18,7 @@ pub fn App() -> impl IntoView {
     let config = AppConfig::load();
 
     // Deferred signal handle for push event routing
-    let state_holder = RwSignal::new_local(None);
+    let state_holder: RwSignal<Option<AppState>> = RwSignal::new(None);
     let push_handler: Rc<dyn Fn(PushEventKind)> = Rc::new(move |evt: PushEventKind| {
         let Some(state) = state_holder.get_untracked() else {
             return;
@@ -43,7 +43,6 @@ pub fn App() -> impl IntoView {
     let state = AppState::new(config, worker);
     state_holder.set(Some(state.clone()));
 
-    // Initialize Web Locks + BroadcastChannel leader election
     let on_acquired: Rc<dyn Fn()> = {
         let s = state.clone();
         Rc::new(move || {
@@ -75,7 +74,6 @@ pub fn App() -> impl IntoView {
     let on_follower: Rc<dyn Fn()> = {
         let s = state.clone();
         Rc::new(move || {
-            // Do not open IndexedDB or run /sync while another tab is Leader
             s.tab_role.set(TabRole::Follower);
             s.initializing.set(false);
         })
@@ -131,10 +129,13 @@ pub fn App() -> impl IntoView {
 
                 if state_view.session.get().is_some() {
                     view! {
-                        <div class="chat-layout">
-                            <Sidebar state=state_view.clone() />
-                            <ChatView state=state_view.clone() />
-                        </div>
+                        <>
+                            <div class="chat-layout">
+                                <Sidebar state=state_view.clone() />
+                                <ChatView state=state_view.clone() />
+                            </div>
+                            <ImportModal state=state_view.clone() />
+                        </>
                     }.into_any()
                 } else {
                     view! {
@@ -181,13 +182,30 @@ fn handle_push_event(state: &AppState, evt: PushEventKind) {
                 );
             });
         }
+        PushEventKind::ImportProgress {
+            job_id,
+            room_id,
+            phase,
+            sent,
+            total,
+            failed,
+            message,
+        } => {
+            state.import_progress.set(Some(ImportProgressUi {
+                job_id,
+                room_id,
+                phase,
+                sent,
+                total,
+                failed,
+                message,
+            }));
+        }
         PushEventKind::SessionExpired { error } => {
             state.session_expired_error.set(Some(error));
         }
         PushEventKind::UploadProgress { .. }
         | PushEventKind::DecryptProgress { .. }
-        | PushEventKind::DeviceTrustChanged { .. } => {
-            // Consumed in Tahap 4 & Tahap 5
-        }
+        | PushEventKind::DeviceTrustChanged { .. } => {}
     }
 }

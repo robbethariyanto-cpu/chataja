@@ -1,6 +1,8 @@
 mod app;
 mod components;
 mod config;
+mod import_store;
+mod import_worker_client;
 mod state;
 mod tab_leader;
 mod worker_client;

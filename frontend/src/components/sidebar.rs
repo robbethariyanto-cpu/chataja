@@ -2,7 +2,7 @@ use leptos::prelude::*;
 use worker_protocol::{RequestKind, ResponseData, RoomMembershipKind, SyncConnectionState};
 
 use crate::components::trust_badge_info;
-use crate::state::AppState;
+use crate::state::{import_source_label, AppState};
 use crate::tab_leader::TabRole;
 
 #[component]
@@ -12,6 +12,7 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
     let tab_role_sig = state.tab_role;
     let rooms_sig = state.rooms;
     let selected_room_sig = state.selected_room_id;
+    let import_modal_sig = state.import_modal_open;
 
     let show_create_modal = RwSignal::new(false);
     let room_name = RwSignal::new(String::new());
@@ -222,7 +223,13 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                         show_create_modal.set(true);
                     }
                 >
-                    "+ Room Privat Baru"
+                    "+ Room Baru"
+                </button>
+                <button
+                    class="btn-secondary btn-sm"
+                    on:click=move |_| import_modal_sig.set(true)
+                >
+                    "Impor Arsip"
                 </button>
             </div>
 
@@ -284,7 +291,7 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                     }
                     fallback=|| view! {
                         <div style="padding: 12px 10px; color: var(--text-muted); font-size: 12.5px;">
-                            "Belum ada room. Buat room privat baru atau tunggu undangan."
+                            "Belum ada room. Buat room privat baru atau impor arsip WhatsApp/Telegram."
                         </div>
                     }
                 >
@@ -308,6 +315,11 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                                 let preview = room
                                     .last_message_preview
                                     .unwrap_or_else(|| "Belum ada pesan".to_string());
+                                let src_tag = if room.is_imported {
+                                    Some(format!("Arsip · {}", import_source_label(room.import_source)))
+                                } else {
+                                    None
+                                };
 
                                 view! {
                                     <button
@@ -328,6 +340,9 @@ pub fn Sidebar(state: AppState) -> impl IntoView {
                                                 ></span>
                                                 <span class="room-name">{room.name}</span>
                                             </div>
+                                            {src_tag.map(|tag| view! {
+                                                <span class="archive-tag">{tag}</span>
+                                            })}
                                             {(room.unread_count > 0).then(|| view! {
                                                 <span class="unread-count">{room.unread_count}</span>
                                             })}
