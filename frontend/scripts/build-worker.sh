@@ -20,7 +20,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORKSPACE_ROOT="$(cd "${FRONTEND_DIR}/.." && pwd)"
 
-STAGING_DIR="${TRUNK_STAGING_DIR:-${FRONTEND_DIR}/dist}"
+if [[ "${TRUNK_STAGING_DIR:-}" == '\\?\'* ]]; then
+  STAGING_WIN="${TRUNK_STAGING_DIR:4}"
+  STAGING_DIR="$(cygpath -u "${STAGING_WIN}")"
+elif [[ -n "${TRUNK_STAGING_DIR:-}" ]]; then
+  STAGING_DIR="$(cygpath -u "${TRUNK_STAGING_DIR}")"
+else
+  STAGING_DIR="${FRONTEND_DIR}/dist"
+fi
+
 OUT_DIR="${STAGING_DIR}/workers/matrix_engine"
 mkdir -p "${OUT_DIR}"
 
