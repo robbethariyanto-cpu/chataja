@@ -24,6 +24,7 @@ web-sys = { workspace = true, features = [
     "BroadcastChannel",
     "Document",
     "DomException",
+    "DomStringList",
     "Element",
     "Event",
     "EventTarget",

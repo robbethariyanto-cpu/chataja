@@ -25,6 +25,7 @@ web-sys = { workspace = true, features = [
     "console",
     "DedicatedWorkerGlobalScope",
     "DomException",
+    "DomStringList",
     "Event",
     "EventTarget",
     "IdbDatabase",
